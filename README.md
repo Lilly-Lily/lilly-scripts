@@ -2,7 +2,7 @@
 
 명조(Wuthering Waves)와 Windows PC 관리를 위해 만든 개인 스크립트 모음.
 
-모든 도구는 Windows PowerShell 5.1 기반이며, 도구마다 폴더가 따로 있음. 자세한 사용법은 각 폴더의 README 참고.
+대부분의 도구는 Windows PowerShell 5.1 기반이며, 도구마다 폴더가 따로 있음. 자세한 사용법은 각 폴더의 README 참고.
 
 > [!WARNING]
 > 개인이 만든 비공식 도구이며, 사용에 따른 책임은 사용자에게 있음.
@@ -25,6 +25,7 @@
 | --- | --- | --- |
 | [HashTool](HashTool/) | 파일·폴더 해시 조회·저장·비교·검증 ([Release](https://github.com/Lilly-Lily/lilly-scripts/releases?q=HashTool)) | 필요 없음 |
 | [Key-Input-Tracer](Key-Input-Tracer/) | 키 입력이 실제 키보드인지 다른 프로그램이 주입한 것인지 구분해 기록 ([Release](https://github.com/Lilly-Lily/lilly-scripts/releases?q=Key-Input-Tracer)) | 필요 없음 |
+| [ShareX-ClipAction](ShareX-ClipAction/) | ShareX가 캡처를 먼저 파일로 저장한 뒤 클립보드에 복사하게 하여 자동 저장 지연 해소 ([Release](https://github.com/Lilly-Lily/lilly-scripts/releases?q=ShareX-ClipAction)) | 필요 없음 |
 
 ## 공통 요구 사항
 
