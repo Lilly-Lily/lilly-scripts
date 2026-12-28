@@ -1,15 +1,15 @@
 ﻿<#
-  WW-ClientLink.ps1  -  명조 클라이언트 심볼릭 링크 도구 v1.1
+  WW-ClientLink.ps1  -  명조 클라이언트 심볼릭 링크 도구 v1.2
   [링크 생성] 원본 클라이언트의 Paks / Resources(영상 포함) / (UHD·HD·SD) 폴더를 대상 클라이언트에 심볼릭 링크로 연결해 용량 중복을 없앱니다.
               대상의 기존 폴더는 삭제하지 않고 이름 뒤에 _backup 을 붙여 보관하며, 확인 후 [백업 삭제]로 정리합니다.
   [링크 관리] 클라이언트(최대 4개: 원본 1 + 링크 3)를 등록해 링크 현황을 확인하고, 연결·해제·깨진 링크 정리·백업 삭제·업데이트 후 동기화를 합니다.
   등록 정보는 이 도구가 있는 폴더의 WW-ClientLink.json, 로그는 logs 폴더에 저장됩니다.
   실행: WW-ClientLink.bat 더블클릭 (관리자 권한이 아니면 UAC 창을 띄워 자기 자신을 관리자 권한으로 다시 실행합니다)
 #>
-param([switch]$NoGui)
+param([switch]$NoGui, [switch]$Elevated)   # Elevated: 승격해서 다시 실행한 경우 (도구가 스스로 붙임)
 
 $ErrorActionPreference = 'Stop'
-$ToolVersion = '1.1'
+$ToolVersion = '1.2'
 $GameDirName = 'Wuthering Waves Game'
 
 # ---------------------------------------------------------------- 관리자 권한 확인 / 자동 상승 (심볼릭 링크 생성에 필요)
@@ -21,22 +21,29 @@ if (-not $NoGui) {
         [Security.Principal.WindowsBuiltInRole]::Administrator
     )) {
         try {
+            # 승격했는데도 관리자가 아니면 계속 다시 실행하게 되므로 멈춘다
+            if ($Elevated) { throw '승격한 뒤에도 관리자 권한이 없습니다. 관리자 계정으로 실행해 주세요.' }
+            # -WindowStyle 을 여기에도 지정해야 Windows 터미널에서 콘솔 창이 최소화로 남지 않는다
             Start-Process -FilePath 'powershell.exe' `
                 -Verb RunAs `
+                -WindowStyle Hidden `
                 -ErrorAction Stop `
                 -ArgumentList @(
                     '-NoProfile',
                     '-ExecutionPolicy', 'Bypass',
                     '-STA',
                     '-WindowStyle', 'Hidden',
-                    '-File', "`"$PSCommandPath`""
+                    '-File', "`"$PSCommandPath`"", '-Elevated'
                 )
         }
         catch {
             Add-Type -AssemblyName System.Windows.Forms
+            $elevMsg = "관리자 권한 승격에 실패하였습니다.`n재실행 후 관리자 권한을 허용하거나 WW-ClientLink.bat 우클릭 후 관리자 권한으로 실행해주세요."
+            # UAC 창에서 [아니요]를 누른 경우(1223)가 아니면 원인도 함께 표시한다
+            if ($_.Exception.Message -notlike ('*' + (New-Object ComponentModel.Win32Exception(1223)).Message.TrimEnd('.') + '*')) { $elevMsg += "`n`n원인: $($_.Exception.Message)" }
 
             [void][System.Windows.Forms.MessageBox]::Show(
-                "관리자 권한 실행이 취소되었거나 실패했습니다.`n`n$($_.Exception.Message)",
+                $elevMsg,
                 '명조 클라이언트 심볼릭 링크 도구',
                 'OK',
                 'Warning'
@@ -193,6 +200,7 @@ $ToolDir      = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path 
 $SettingsFile = Join-Path $ToolDir 'WW-ClientLink.json'
 
 $script:clients  = @()
+$script:checks   = @()
 $script:settings = $null
 $script:sizeCache = @{}
 
@@ -202,6 +210,7 @@ function Get-DefaultSettings {
         Keywords        = @('wuthering', 'wuwa', 'kuro', '명조')
         Depth           = 5      # 탐색 정확도: 3(빠름) / 5(보통) / 7(정확)
         ClientsExpanded = $false
+        Checks          = @()    # 클라이언트 점검 목록 (링크 관리와 별개)
     }
 }
 
@@ -220,6 +229,7 @@ function Read-Settings {
             }
         }
         $d.Clients = $cl
+        $d.Checks = @(@($j.Checks) | Where-Object { $_ -and $_.Path -and $_.Name } | ForEach-Object { @{ Name = [string]$_.Name; Path = [string]$_.Path; Kind = [string]$_.Kind; Role = 'check'; Badge = 'none' } })
         $kw = @($j.Keywords | Where-Object { $_ })
         if ($kw.Count -gt 0) { $d.Keywords = $kw }
         $n = 0
@@ -237,6 +247,7 @@ function Save-AppSettings {
         Keywords        = @($s.Keywords)
         Depth           = [int]$s.Depth
         ClientsExpanded = [bool]$s.ClientsExpanded
+        Checks          = @($script:checks | ForEach-Object { [ordered]@{ Name = $_.Name; Path = $_.Path; Kind = [string]$_.Kind } })
     }
     try {
         $tmpf = $SettingsFile + '.tmp'
@@ -261,8 +272,8 @@ function Sort-Clients($list) {
 $script:KRKinds = @(@{ Name = '공식'; Id = '50004' }, @{ Name = '구글'; Id = '50009' }, @{ Name = '에픽'; Id = '50003' }, @{ Name = '스팀'; Id = '50019' })
 $script:krCache = @{}
 $script:krSrc = @{}
-# 런처 설정(KRApp.conf)의 앱 ID. 없거나 읽을 수 없으면 $null
-function Get-KRAppConfId([string]$root) {
+# 런처 설정(KRApp.conf)의 원문. 없거나 읽을 수 없으면 $null (키가 들어 있으므로 화면이나 로그에 남기지 않는다)
+function Read-KRAppConfText([string]$root) {
     try {
         $dirs = @(Get-ChildItem -LiteralPath $root -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d+(\.\d+){1,3}$' -and (Test-Path -LiteralPath (Join-Path $_.FullName 'Assets\KRApp.conf') -PathType Leaf) })
         if ($dirs.Count -eq 0) { return $null }
@@ -274,10 +285,16 @@ function Get-KRAppConfId([string]$root) {
             $pad = (4 - ($raw.Length % 4)) % 4; if ($pad) { $raw += ('=' * $pad) }
             $b = [Convert]::FromBase64String($raw)
             for ($k = 0; $k -lt $b.Length; $k++) { $b[$k] = [byte]($b[$k] -bxor 0x63) }
-            $m = [regex]::Match([Text.Encoding]::UTF8.GetString($b), '"appId"\s*:\s*"(\d+)"')
-            if ($m.Success) { return $m.Groups[1].Value }
+            $t = [Text.Encoding]::UTF8.GetString($b)
+            if ($t -match '"appId"\s*:\s*"\d+"') { return $t }
         } catch { }
     }
+    return $null
+}
+# 런처 설정의 앱 ID. 없거나 읽을 수 없으면 $null
+function Get-KRAppConfId([string]$root) {
+    $m = [regex]::Match([string](Read-KRAppConfText $root), '"appId"\s*:\s*"(\d+)"')
+    if ($m.Success) { return $m.Groups[1].Value }
     return $null
 }
 # 런처 설정 기준 종류 이름. 없으면 ''
@@ -658,7 +675,7 @@ function Write-JsonText([string]$f, [string]$text, [bool]$bom) {
         [void]((Read-JsonText $tmp).Text | ConvertFrom-Json)
         $done = $false
         if (Test-Path -LiteralPath $f -PathType Leaf) {
-            try { [IO.File]::Replace($tmp, $f, $null); $done = $true } catch { }
+            try { [IO.File]::Replace($tmp, $f, [NullString]::Value); $done = $true } catch { }
         }
         if (-not $done) { Move-Item -LiteralPath $tmp -Destination $f -Force -ErrorAction Stop }
     } catch {
@@ -1324,7 +1341,7 @@ if ($NoGui) { return }
 
 if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     $exe = (Get-Process -Id $PID).Path
-    Start-Process -FilePath $exe -ArgumentList @('-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'))
+    Start-Process -FilePath $exe -WindowStyle Hidden -ArgumentList @('-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'))
     exit
 }
 
@@ -1337,20 +1354,8 @@ using System.Runtime.InteropServices;
 
 public static class WWCLNative
 {
-    [DllImport("user32.dll", SetLastError = true)]
-    static extern bool ChangeWindowMessageFilterEx(IntPtr hWnd, uint msg, uint action, IntPtr pChangeFilterStruct);
     [DllImport("user32.dll")]
     public static extern bool SetProcessDPIAware();
-
-    // 관리자 권한 창이 일반 권한 탐색기의 드롭을 받을 수 있게 메시지 필터를 연다 (UIPI)
-    public static void AllowDropMessages(IntPtr h)
-    {
-        uint[] msgs = new uint[] { 0x233, 0x4A, 0x49 };
-        foreach (uint m in msgs)
-        {
-            try { ChangeWindowMessageFilterEx(h, m, 1, IntPtr.Zero); } catch { }
-        }
-    }
 }
 
 public static class WWCLFolderPicker
@@ -1437,6 +1442,134 @@ try { [void][WWCLNative]::SetProcessDPIAware() } catch { }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
+
+# 알림·확인 창은 모두 이 클래스로 띄운다. 다른 프로그램(탐색기 등)이 활성일 때 MessageBox 를 그냥 띄우면 주인 창이 없어
+# '항상 위' 상태의 도구 창에 가려지므로, 주인 창을 정해 주고 항상 맨 위에 표시한다 ('항상 위' 설정과 관계없음).
+if (-not ('WWCLMsg' -as [type])) {
+    Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+public static class WWCLMsg
+{
+    [DllImport("user32.dll")]
+    static extern bool IsWindowEnabled(IntPtr h);
+
+    static IWin32Window Owner()
+    {
+        Form f = Form.ActiveForm;
+        if (f != null && f.Visible) return f;
+        for (int i = Application.OpenForms.Count - 1; i >= 0; i--)
+        {
+            f = Application.OpenForms[i];
+            if (f.Visible && IsWindowEnabled(f.Handle)) return f;   // 대화상자가 떠 있으면 그 뒤의 창은 비활성이다
+        }
+        return null;
+    }
+    static DialogResult Core(IWin32Window o, string t, string c, MessageBoxButtons b, MessageBoxIcon i, MessageBoxDefaultButton d)
+    {
+        return MessageBox.Show(o ?? Owner(), t, c, b, i, d, (MessageBoxOptions)(0x40000 | 0x10000));   // MB_TOPMOST | MB_SETFOREGROUND
+    }
+    public static DialogResult Show(string t, string c, MessageBoxButtons b, MessageBoxIcon i) { return Core(null, t, c, b, i, MessageBoxDefaultButton.Button1); }
+    public static DialogResult Show(string t, string c, MessageBoxButtons b, MessageBoxIcon i, MessageBoxDefaultButton d) { return Core(null, t, c, b, i, d); }
+    public static DialogResult Show(IWin32Window o, string t, string c, MessageBoxButtons b, MessageBoxIcon i) { return Core(o, t, c, b, i, MessageBoxDefaultButton.Button1); }
+    public static DialogResult Show(IWin32Window o, string t, string c, MessageBoxButtons b, MessageBoxIcon i, MessageBoxDefaultButton d) { return Core(o, t, c, b, i, d); }
+}
+'@
+}
+
+# 탐색기에서 폴더 끌어다 놓기. WinForms 의 AllowDrop(OLE 방식)은 일반 권한 탐색기에서 관리자 권한 창으로 놓을 때 Windows 가 막으므로
+# 메시지 방식(WM_DROPFILES)으로 받는다. 두 방식은 함께 쓸 수 없어 AllowDrop 은 쓰지 않는다. 메시지는 놓기가 끝난 뒤에 와서 탐색기를 붙잡지 않는다.
+if (-not ('WWCLFileDrop' -as [type])) {
+    Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Forms;
+
+public class WWCLFileDrop : NativeWindow
+{
+    [DllImport("shell32.dll")] static extern void DragAcceptFiles(IntPtr h, bool accept);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern uint DragQueryFile(IntPtr d, uint i, StringBuilder s, uint n);
+    [DllImport("shell32.dll")] static extern void DragFinish(IntPtr d);
+    [DllImport("user32.dll")] static extern bool ChangeWindowMessageFilterEx(IntPtr h, uint msg, uint action, IntPtr p);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+
+    readonly Control target;
+    public object Tag;
+    public string[] Files = new string[0];
+    public event EventHandler Dropped;
+
+    public WWCLFileDrop(Control c)
+    {
+        target = c;
+        c.HandleCreated += delegate { Attach(); };
+        c.HandleDestroyed += delegate { ReleaseHandle(); };
+        if (c.IsHandleCreated) Attach();
+    }
+    void Attach()
+    {
+        AssignHandle(target.Handle);
+        foreach (uint m in new uint[] { 0x233, 0x4A, 0x49 }) ChangeWindowMessageFilterEx(target.Handle, m, 1, IntPtr.Zero);
+        DragAcceptFiles(target.Handle, true);
+    }
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg != 0x233) { base.WndProc(ref m); return; }
+        IntPtr d = m.WParam;
+        uint n = DragQueryFile(d, 0xFFFFFFFF, null, 0);
+        string[] f = new string[n];
+        for (uint i = 0; i < n; i++)
+        {
+            StringBuilder s = new StringBuilder((int)DragQueryFile(d, i, null, 0) + 1);
+            DragQueryFile(d, i, s, (uint)s.Capacity);
+            f[i] = s.ToString();
+        }
+        DragFinish(d);
+        m.Result = IntPtr.Zero;
+        Form top = target.FindForm();
+        if (n == 0 || Dropped == null || (top != null && !IsWindowEnabled(top.Handle))) return;   // 대화상자가 떠 있으면 무시
+        Files = f;
+        Dropped(this, EventArgs.Empty);
+    }
+}
+'@
+}
+
+# 대화상자(모달)가 떠 있으면 메인 창은 비활성이라 클릭 이벤트가 오지 않는다. 비활성 창에도 오는 WM_SETCURSOR(HTERROR)를 받아
+# 커서가 지정한 컨트롤 위에 있을 때의 클릭만 따로 알려준다. 메인 창은 계속 비활성으로 두므로 대화상자의 동작은 그대로다.
+if (-not ('WWCLDisabledClick' -as [type])) {
+    Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+using System;
+using System.Windows.Forms;
+
+public class WWCLDisabledClick : NativeWindow
+{
+    readonly Control target;
+    public event EventHandler Clicked;
+    public WWCLDisabledClick(Control c) { target = c; }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x20)   // WM_SETCURSOR
+        {
+            long lp = m.LParam.ToInt64();
+            int hit = (short)(lp & 0xFFFF);
+            int mouse = (int)((lp >> 16) & 0xFFFF);
+            if (hit == -2 && (mouse == 0x200 || mouse == 0x201) && target.Visible && target.RectangleToScreen(target.ClientRectangle).Contains(Cursor.Position))
+            {
+                Cursor.Current = Cursors.Hand;
+                if (mouse == 0x201 && Clicked != null) Clicked(this, EventArgs.Empty);
+                m.Result = (IntPtr)1;
+                return;
+            }
+        }
+        base.WndProc(ref m);
+    }
+}
+'@
+}
 
 # ---------------------------------------------------------------- 디자인 도우미
 
@@ -1715,7 +1848,7 @@ $gtmp = $form.CreateGraphics(); $script:sc = $gtmp.DpiX / 96.0; $gtmp.Dispose()
 function S([double]$n) { return [int]($n * $script:sc) }
 $wa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $form.ClientSize = New-Object Drawing.Size((S 940), (S 900))
-$form.MinimumSize = New-Object Drawing.Size((S 900), (S 600))
+$form.MinimumSize = New-Object Drawing.Size((S 930), (S 600))
 $form.StartPosition = 'CenterScreen'
 $form.TopMost = $true
 Set-DoubleBuffered $form
@@ -1723,7 +1856,10 @@ Set-DoubleBuffered $form
 # ---- 상단 바
 $cardTop = New-Card
 $tglTop = New-Toggle '항상 위' $true { $form.TopMost = $tglTop.Tag.On } $cardTop
+$script:topClick = New-Object WWCLDisabledClick($tglTop)
+$script:topClick.add_Clicked({ $tglTop.Tag.On = -not $tglTop.Tag.On; $tglTop.Invalidate(); $form.TopMost = $tglTop.Tag.On })
 $btnLog = New-Button '최근 로그 열기' $false $cardTop
+$btnUpd = New-Button '업데이트 확인' $false $cardTop
 
 # ---- 원본 / 대상 카드
 $cardSrc = New-Card
@@ -1738,11 +1874,11 @@ foreach ($pair in @(@('src', '원본', $cardSrc, '링크가 가리킬 실제 파
     $side = $pair[0]; $card = $pair[2]
     $title = New-Pill $(if ($side -eq 'src') { '원본' } else { '링크' }) $(if ($side -eq 'src') { $cAccent } else { $cOk }) $card
     $subt = New-Text $pair[3] $fontBase $cSub $card
-    $btn = New-Button '찾아보기' $false $card
+    $btn = New-Button '폴더 찾기' $false $card
     $box = New-Object Windows.Forms.Panel
     $box.BackColor = $cCard; $box.Cursor = 'Hand'
     Set-DoubleBuffered $box
-    $box.Tag = @{ Side = $side; Drag = $false; Label = $pair[1] }
+    $box.Tag = @{ Side = $side; Label = $pair[1] }
     $card.Controls.Add($box)
     $sides[$side] = @{ Title = $title; Sub = $subt; Btn = $btn; Box = $box; Card = $card }
 }
@@ -1753,8 +1889,7 @@ foreach ($side in 'src', 'dst') {
         param($s, $e)
         $g = $e.Graphics; $g.SmoothingMode = 'AntiAlias'
         $tag = $s.Tag
-        $fill = if ($tag.Drag) { [Drawing.Color]::FromArgb(236, 245, 255) } else { $cCard }
-        $line = if ($tag.Drag) { $cAccent } else { $cDash }
+        $fill = $cCard; $line = $cDash
         $gp = Get-RoundPath 2 2 ($s.Width - 5) ($s.Height - 5) (S 12)
         $br = New-Object Drawing.SolidBrush($fill)
         $pen = New-Object Drawing.Pen($line, 2)
@@ -2001,7 +2136,7 @@ $lblLogTitle = New-Text '진행 로그' $fontBold $cText $cardLog
 $txtLog = New-Object Windows.Forms.TextBox
 $txtLog.Multiline = $true; $txtLog.ReadOnly = $true; $txtLog.ScrollBars = 'Vertical'
 $txtLog.BorderStyle = 'None'; $txtLog.BackColor = $cCard; $txtLog.ForeColor = $cText; $txtLog.Font = $fontPath
-$txtLog.Text = '준비 완료.' + "`r`n" + '링크 생성, 또는 링크 관리 탭에서 작업을 수행해 주세요.' + "`r`n"
+$txtLog.Text = '준비 완료.' + "`r`n" + '원하는 탭에서 작업을 수행해 주세요.' + "`r`n"
 $cardLog.Controls.Add($txtLog)
 
 function Log([string]$m) {
@@ -2030,9 +2165,10 @@ function Do-Layout {
 
     $topH = S 52
     $cardTop.SetBounds($m, $y, $cw, $topH)
-    $tabBar.SetBounds((S 12), (S 8), (S 232), (S 36))
-    $tglTop.SetBounds((S 262), (S 11), (S 170), (S 30))
+    $tabBar.SetBounds((S 12), (S 8), (S 384), (S 36))
+    $tglTop.SetBounds((S 408), (S 11), (S 150), (S 30))
     $btnLog.SetBounds(($cw - (S 16) - (S 160)), (S 8), (S 160), (S 36))
+    $btnUpd.SetBounds(($cw - (S 16) - (S 160) - (S 8) - (S 130)), (S 8), (S 130), (S 36))
     $y += $topH + (S 12)
 
     if ($script:tab -eq 'create') {
@@ -2103,6 +2239,32 @@ function Do-Layout {
         $y += (S 28) + (S 8)
         $logAuto = S 300
         $script:createTotal = $y + $logAuto + (S 16)
+    } elseif ($script:tab -eq 'repair') {
+        $logAuto = S 218      # 링크 관리 탭의 로그와 같은 높이. 결과 목록은 스크롤할 수 있다
+        $bh = S 42
+        $ch = [Math]::Max((S 360), ([int]$script:createTotal - (S 16) - $logAuto - $bh - (S 24) - $y))
+        $cardRep.SetBounds($m, $y, $cw, $ch)
+        $lblRepTitle.SetBounds((S 16), (S 12), (S 300), (S 26))
+        $lblRepSub.SetBounds((S 16), (S 38), ($cw - (S 32)), (S 24))
+        $rvc = $script:rv.client
+        $rvc.Legend.SetBounds((S 16), (S 70), ($cw - (S 32)), (S 94))
+        # 목록 위 한 줄: 개수 / 목록 추가 버튼 3개 | 정밀 점검 스위치, 점검 시작 (오른쪽부터 채움)
+        $bx = $cw - (S 16)
+        foreach ($p in @($btnCliScan, 82), @($tglRepFull, 256), $null, @($btnChkImp, 172), @($btnChkAdd, 82), @($btnChkFind, 82)) {
+            if (-not $p) { $bx -= (S 4); $divChk.SetBounds($bx, (S 179), 1, (S 20)); $bx -= (S 12); continue }   # 두 묶음 사이의 세로선 (양쪽 간격 12)
+            $bx -= (S $p[1]); $p[0].SetBounds($bx, (S 174), (S $p[1]), (S 30)); $bx -= (S 8)
+        }
+        $lblChkCnt.SetBounds((S 16), (S 178), [Math]::Max((S 40), ($bx - (S 16))), (S 26))
+        $rvc.Scroll.SetBounds((S 16), (S 212), ($cw - (S 32)), ($ch - (S 212) - (S 14) - (S 68) - (S 10)))
+        $boxRep.SetBounds((S 16), ($ch - (S 14) - (S 68)), ($cw - (S 32)), (S 68))
+        Update-RepairView 'client'
+        $y += $ch + (S 12)
+        $btnRepRun.SetBounds($m, $y, (S 140), $bh)
+        $btnRepUndo.SetBounds(($m + (S 150)), $y, (S 90), $bh)
+        $btnRepDel.SetBounds(($m + (S 250)), $y, (S 130), $bh)
+        $btnRepCopy.SetBounds(($m + (S 390)), $y, (S 90), $bh)
+        $lblRepSum.SetBounds(($m + (S 492)), $y, ($cw - (S 492)), $bh)
+        $y += $bh + (S 12)
     } else {
         # 등록된 클라이언트
         $ch = S 52
@@ -2122,12 +2284,12 @@ function Do-Layout {
         $lblSelInfo.SetBounds($m, $y, $cw, (S 34))
         $y += (S 34) + (S 10)
         $bh = S 42
-        $mBtnConn.SetBounds($m, $y, (S 150), $bh)
-        $mBtnDisc.SetBounds(($m + (S 162)), $y, (S 150), $bh)
-        $mBtnRef.SetBounds(($m + (S 324)), $y, (S 110), $bh)
-        $mBtnBroken.SetBounds(($m + (S 446)), $y, (S 140), $bh)
-        $mBtnClean.SetBounds(($m + (S 598)), $y, (S 120), $bh)
-        $mBtnSync.SetBounds(($m + $cw - (S 180)), $y, (S 180), $bh)
+        # 여섯 버튼의 폭 합계 850 + 간격 12 × 5. 창이 좁으면 폭만 비율대로 줄인다
+        $bf = [Math]::Min(1.0, ($cw - 5 * (S 12)) / (S 850)); $bx = $m
+        foreach ($p in @($mBtnConn, 150), @($mBtnDisc, 150), @($mBtnRef, 110), @($mBtnBroken, 140), @($mBtnClean, 120)) {
+            $pw = [int][Math]::Floor((S $p[1]) * $bf); $p[0].SetBounds($bx, $y, $pw, $bh); $bx += $pw + (S 12)
+        }
+        $pw = [int][Math]::Floor((S 180) * $bf); $mBtnSync.SetBounds(($m + $cw - $pw), $y, $pw, $bh)
         $y += $bh + (S 6)
         $lblSum.SetBounds($m, $y, $cw, (S 28))
         $y += (S 28) + (S 8)
@@ -2277,7 +2439,7 @@ function Set-Side([string]$side, [string]$p) {
         if ($st -and $st.Seedable) {
             $m = "대상 런처에는 클라이언트 파일이 없습니다.`r`n원본 클라이언트를 기반으로 이식·링크할 수 있습니다."
             if (-not $script:paths.src) { $m += "`r`n`r`n(원본 경로를 먼저 지정해 주세요.)" }
-            [void][Windows.Forms.MessageBox]::Show($m, '클라이언트 이식 설정', 'OK', 'Information')
+            [void][WWCLMsg]::Show($m, '클라이언트 이식 설정', 'OK', 'Information')
         }
     }
 }
@@ -2313,33 +2475,23 @@ function Test-SymlinkAbility {
     return $ok
 }
 
-# ---------------------------------------------------------------- 드롭 / 찾아보기 연결 (이식 도구와 동일)
+# ---------------------------------------------------------------- 드롭 / 폴더 찾기 연결 (이식 도구와 동일)
+
+# 끌어다 놓기 연결. $work 는 (놓은 경로 목록, $arg) 를 받는다
+$script:drops = @()
+function Add-FileDrop($ctl, [scriptblock]$work, $arg = $null) {
+    $d = New-Object WWCLFileDrop($ctl)
+    $d.Tag = @{ Work = $work; Arg = $arg }
+    $d.add_Dropped({ param($s, $e) if ($script:busy) { return }; $form.Activate(); & $s.Tag.Work @($s.Files) $s.Tag.Arg })
+    $script:drops += $d
+}
+# 파일을 놓으면 그 파일이 있는 폴더로 바꾼다
+function Get-DropFolders($files) { return @($files | ForEach-Object { $p = [string]$_; if (Test-Path -LiteralPath $p -PathType Leaf) { $p = Split-Path $p -Parent }; $p } | Select-Object -Unique) }
 
 foreach ($side in 'src', 'dst') {
     $box = $sides[$side].Box
-    $card = $sides[$side].Card
-    foreach ($c in $box, $card) {
-        $c.AllowDrop = $true
-        $c.Add_HandleCreated({ param($s, $e) [WWCLNative]::AllowDropMessages($s.Handle) })
-    }
-    $box.Add_DragEnter({
-        param($s, $e)
-        if ($e.Data.GetDataPresent([Windows.Forms.DataFormats]::FileDrop) -and -not $script:busy) {
-            $e.Effect = [Windows.Forms.DragDropEffects]::Copy
-            $s.Tag.Drag = $true; $s.Invalidate()
-        }
-    })
-    $box.Add_DragLeave({ param($s, $e) $s.Tag.Drag = $false; $s.Invalidate() })
-    $box.Add_DragDrop({
-        param($s, $e)
-        $s.Tag.Drag = $false; $s.Invalidate()
-        $f = $e.Data.GetData([Windows.Forms.DataFormats]::FileDrop)
-        if ($f) { Set-Side $s.Tag.Side ([string]$f[0]) }
-    })
     # 박스 밖(카드 영역)에 떨어뜨려도 받기
-    $card.Tag = $side
-    $card.Add_DragEnter({ param($s, $e) if ($e.Data.GetDataPresent([Windows.Forms.DataFormats]::FileDrop) -and -not $script:busy) { $e.Effect = [Windows.Forms.DragDropEffects]::Copy } })
-    $card.Add_DragDrop({ param($s, $e) $f = $e.Data.GetData([Windows.Forms.DataFormats]::FileDrop); if ($f) { Set-Side $s.Tag ([string]$f[0]) } })
+    foreach ($c in $box, $sides[$side].Card) { Add-FileDrop $c { param($f, $a) Set-Side $a ([string]$f[0]) } $side }
     # 클릭하면 폴더 선택
     $box.Add_Click({ param($s, $e) Invoke-Browse $s.Tag.Side })
     $sides[$side].Btn.Name = $side
@@ -2414,7 +2566,8 @@ function Get-SeedSpec([string]$srcGame, [string]$dstGame, [string[]]$keys, [stri
     if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { $r.Error = "원본에 launcherDownloadConfig.json이 없습니다:`r`n" + $f; return $r }
     try { $j = (Read-JsonText $f).Text | ConvertFrom-Json } catch { $r.Error = "원본 launcherDownloadConfig.json을 읽을 수 없습니다:`r`n" + $f; return $r }
     $base = [string]$j.version
-    if ($base -notmatch '^\d+\.\d+(\.\d+)?$') { $r.Error = '원본 설정 파일의 version 값을 확인할 수 없습니다.'; return $r }
+    # 최상위 version 은 빈칸인 설정이 정상으로 존재한다(에픽 등). 빈칸은 그대로 대상에 옮기고, 값이 있는데 형식이 다를 때만 막는다.
+    if ($base -ne '' -and $base -notmatch '^\d+\.\d+(\.\d+)?$') { $r.Error = '원본 설정 파일의 version 값을 확인할 수 없습니다.'; return $r }
     $bj = @(); $packs = [ordered]@{}; $max = $null
     foreach ($q in 'UHD', 'HD', 'SD') {
         if ($keys -notcontains $q) { continue }
@@ -2485,7 +2638,7 @@ function Invoke-SeedAppId([int]$idx) {
     foreach ($x in $SeedTypes) { if ([string]$x.Id -eq $oldId) { $oldName = ('{0} ({1})' -f $x.Name, $x.Id); break } }
     $run = Get-RunningConflicts @($ds.Game)
     if ($run.Count -gt 0) { Show-Warn ("런처(트레이 포함)가 실행 중입니다. 완전히 종료한 뒤 다시 시도하세요:`r`n" + ($run -join ', ')); return }
-    $ans = [Windows.Forms.MessageBox]::Show(("클라이언트 종류를 변경할까요?`r`n`r`n{0} → {1} (앱 ID {2})`r`n`r`n대상 설정 파일(launcherDownloadConfig.json)의 앱 ID만 수정합니다." -f $oldName, $new.Name, $new.Id), '클라이언트 종류 변경', 'YesNo', 'Question', 'Button2')
+    $ans = [WWCLMsg]::Show(("클라이언트 종류를 변경할까요?`r`n`r`n{0} → {1} (앱 ID {2})`r`n`r`n대상 설정 파일(launcherDownloadConfig.json)의 앱 ID만 수정합니다." -f $oldName, $new.Name, $new.Id), '클라이언트 종류 변경', 'YesNo', 'Question', 'Button2')
     if ($ans -ne 'Yes') { return }
     try {
         $g = $m.Groups[2]
@@ -2760,7 +2913,7 @@ function Get-PlanText($a) {
     }
 }
 
-function Show-Warn([string]$msg, [string]$title = '중단') { [void][Windows.Forms.MessageBox]::Show($msg, $title, 'OK', 'Warning') }
+function Show-Warn([string]$msg, [string]$title = '중단') { [void][WWCLMsg]::Show($msg, $title, 'OK', 'Warning') }
 
 # ---------------------------------------------------------------- ② 런처 [게임 복구] · 게임 실행 확인 (도구가 대신하지 않는 사용자 확인 단계)
 
@@ -2782,7 +2935,7 @@ $btnPrev.Add_Click({
     $tail = '[예]를 누르면 [백업 삭제]를 진행할 수 있습니다.'
     if ($script:linkPending -and -not $script:seedPending) { $tail = '[예]를 누르면 확인 완료로 표시합니다. (백업이 있으면 [백업 삭제]를 진행할 수 있습니다.)' }
     if ($script:seedPending) { $tail = '[예]를 누르면 클라이언트 이식 설정이 완료된 것으로 표시합니다.' }
-    $ans = [Windows.Forms.MessageBox]::Show("대상 런처에서 [게임 복구]를 마쳤고 게임 실행이 정상적으로 되는 것을 확인했습니까?`r`n`r`n" + $tail, '확인', 'YesNo', 'Question', 'Button2')
+    $ans = [WWCLMsg]::Show("대상 런처에서 [게임 복구]를 마쳤고 게임 실행이 정상적으로 되는 것을 확인했습니까?`r`n`r`n" + $tail, '확인', 'YesNo', 'Question', 'Button2')
     if ($ans -ne 'Yes') { return }
     $script:ok2 = $true
     Update-Rows
@@ -2865,7 +3018,7 @@ $btnRun.Add_Click({
         $cid = Get-KRAppConfId $ds.Root
         if ($cid -and $cid -ne [string]$stype.Id) {
             $cn = $cid; foreach ($x in $SeedTypes) { if ([string]$x.Id -eq $cid) { $cn = ('{0} ({1})' -f $x.Name, $x.Id) } }
-            $mw = [Windows.Forms.MessageBox]::Show(("선택한 종류 [{0} ({1})]가 대상 런처 설정의 종류 [{2}]와 다릅니다.`r`n다른 종류로 설정하면 런처가 클라이언트를 인식하지 못할 수 있습니다.`r`n`r`n그래도 진행할까요?" -f $stype.Name, $stype.Id, $cn), '종류 확인', 'YesNo', 'Warning', 'Button2')
+            $mw = [WWCLMsg]::Show(("선택한 종류 [{0} ({1})]가 대상 런처 설정의 종류 [{2}]와 다릅니다.`r`n다른 종류로 설정하면 런처가 클라이언트를 인식하지 못할 수 있습니다.`r`n`r`n그래도 진행할까요?" -f $stype.Name, $stype.Id, $cn), '종류 확인', 'YesNo', 'Warning', 'Button2')
             if ($mw -ne 'Yes') { return }
         }
         $spec = Get-SeedSpec $ss.Game $ds.Game $keys ([string]$stype.Id)
@@ -2905,7 +3058,7 @@ $btnRun.Add_Click({
     }
     $askTail = '위의 설정으로 링크를 진행할까요?'
     if ($seed) { $askTail = '위의 설정으로 진행할까요?' }
-    $ans = [Windows.Forms.MessageBox]::Show((($lines -join "`r`n") + "`r`n`r`n" + $askTail), '링크 확인', 'YesNo', 'Question', 'Button2')
+    $ans = [WWCLMsg]::Show((($lines -join "`r`n") + "`r`n`r`n" + $askTail), '링크 확인', 'YesNo', 'Question', 'Button2')
     if ($ans -ne 'Yes') { return }
     $offer = $false
     $offSrc = $ss.Root; $offDst = $ds.Root
@@ -2981,7 +3134,7 @@ $btnUndo.Add_Click({
             Show-Warn "설정 파일이 그 사이 바뀌어 있어 되돌리지 않았습니다.`r`n이 기록은 목록에서 제거합니다."
             $script:undoStack = @($st | Select-Object -First ($st.Count - 1)); Update-Rows; return
         }
-        $ans = [Windows.Forms.MessageBox]::Show(("마지막 작업을 취소합니다.`r`n`r`n- 클라이언트 종류 변경: {0}`r`n  (앱 ID를 원래 값으로 복원)`r`n`r`n계속할까요?" -f $entry.Desc), '되돌리기 확인', 'YesNo', 'Warning', 'Button2')
+        $ans = [WWCLMsg]::Show(("마지막 작업을 취소합니다.`r`n`r`n- 클라이언트 종류 변경: {0}`r`n  (앱 ID를 원래 값으로 복원)`r`n`r`n계속할까요?" -f $entry.Desc), '되돌리기 확인', 'YesNo', 'Warning', 'Button2')
         if ($ans -ne 'Yes') { return }
         try {
             Write-JsonText $entry.File $entry.OldText $entry.Bom
@@ -3029,7 +3182,7 @@ $btnUndo.Add_Click({
     $txt = ($acts | ForEach-Object { '- ' + $_.Rec.Sub + ': ' + $_.Text }) -join "`r`n"
     if ($seedFiles.Count -gt 0) { $txt += "`r`n- 이 도구가 만든 파일 {0}개 삭제 (런처 설정 파일, DB)" -f $seedFiles.Count }
     if ($edList.Count -gt 0) { $txt += "`r`n- 런처 설정 파일 {0}개를 수정 전 내용으로 복원" -f $edList.Count }
-    $ans = [Windows.Forms.MessageBox]::Show(("마지막 [링크 실행]을 취소합니다.`r`n`r`n" + $txt + "`r`n`r`n계속할까요?"), '되돌리기 확인', 'YesNo', 'Warning', 'Button2')
+    $ans = [WWCLMsg]::Show(("마지막 [링크 실행]을 취소합니다.`r`n`r`n" + $txt + "`r`n`r`n계속할까요?"), '되돌리기 확인', 'YesNo', 'Warning', 'Button2')
     if ($ans -ne 'Yes') { return }
     Set-Busy $true
     try {
@@ -3123,7 +3276,7 @@ $btnClean.Add_Click({
     $txt = ($cands | ForEach-Object { '- {0}  ({1:N1} GB)' -f $_.Path, $_.GB }) -join "`r`n"
     $msg = "다음 백업 폴더를 영구 삭제합니다 (휴지통으로 가지 않음).`r`n런처 실행과 [게임 복구]를 확인한 뒤에만 진행하세요.`r`n`r`n$txt"
     if ($skipped.Count -gt 0) { $msg += "`r`n`r`n제외(원래 폴더가 링크 상태가 아님):`r`n" + ($skipped -join "`r`n") }
-    $ans = [Windows.Forms.MessageBox]::Show(($msg + "`r`n`r`n계속할까요?"), '백업 삭제 확인', 'YesNo', 'Warning', 'Button2')
+    $ans = [WWCLMsg]::Show(($msg + "`r`n`r`n계속할까요?"), '백업 삭제 확인', 'YesNo', 'Warning', 'Button2')
     if ($ans -ne 'Yes') { return }
     Set-Busy $true
     try {
@@ -3171,6 +3324,24 @@ function Rc($x, $y, $w, $h) { return (New-Object Drawing.Rectangle([int]$x, [int
 function Draw-Txt($g, [string]$t, $font, $rect, $color, [string]$flags = 'Left,VerticalCenter,SingleLine,EndEllipsis') {
     [Windows.Forms.TextRenderer]::DrawText($g, $t, $font, $rect, $color, [Windows.Forms.TextFormatFlags]$flags)
 }
+# 글꼴별 글자 위치(px): Top·Bottom 은 한글이 그려지는 범위, Base 는 글자가 놓이는 밑선. 크기가 다른 글꼴을 한 줄에 맞춰 쓸 때 쓴다
+$script:fontMet = @{}
+function Get-FontMetric($font) {
+    $k = '{0}|{1}|{2}' -f $font.Name, $font.SizeInPoints, $font.Style
+    if (-not $script:fontMet.ContainsKey($k)) {
+        $m = @{}; $sz = [Windows.Forms.TextRenderer]::MeasureText('공식', $font)
+        foreach ($t in '공식', 'H') {
+            $bmp = New-Object Drawing.Bitmap($sz.Width, $sz.Height); $bg = [Drawing.Graphics]::FromImage($bmp); $bg.Clear([Drawing.Color]::White)
+            [Windows.Forms.TextRenderer]::DrawText($bg, $t, $font, (New-Object Drawing.Point(0, 0)), [Drawing.Color]::Black, [Drawing.Color]::White)
+            $a = -1; $b = 0
+            for ($y = 0; $y -lt $bmp.Height; $y++) { for ($x = 0; $x -lt $bmp.Width; $x++) { if ($bmp.GetPixel($x, $y).GetBrightness() -lt 0.5) { if ($a -lt 0) { $a = $y }; $b = $y; break } } }
+            if ($t -eq 'H') { $m.Base = $b } else { $m.Top = $a; $m.Bottom = $b }
+            $bg.Dispose(); $bmp.Dispose()
+        }
+        $script:fontMet[$k] = $m
+    }
+    return $script:fontMet[$k]
+}
 function Draw-Round($g, $r, $fill, $line, [float]$lw, [bool]$dash, [float]$rad) {
     $gp = Get-RoundPath ($r.X + 0.5) ($r.Y + 0.5) ($r.Width - 1) ($r.Height - 1) $rad
     if ($fill) { $br = New-Object Drawing.SolidBrush($fill); $g.FillPath($br, $gp); $br.Dispose() }
@@ -3213,9 +3384,9 @@ function Draw-MiniBtn($g, $r, [string]$text, $fore, $line) {
 }
 
 # 알약 모양 배지. 반환: 배지 너비(px)
-function Draw-Badge($g, [int]$x, [int]$y, [string]$text, $color, [int]$minW = 0) {
+function Draw-Badge($g, [int]$x, [int]$y, [string]$text, $color, [int]$minW = 0, [int]$pad = 22) {
     $tw = [Windows.Forms.TextRenderer]::MeasureText($text, $fontSmall).Width
-    $w = [Math]::Max([int]($tw + (S 22)), $minW)
+    $w = [Math]::Max([int]($tw + (S $pad)), $minW)
     $r = Rc $x $y $w (S 22)
     Draw-Round $g $r $color $null 1 $false (S 11)
     # 한글 글리프는 오른쪽 여백이 있어 글자 잉크가 왼쪽으로 치우쳐 보임 -> 글자 영역만 1px 오른쪽으로 보정
@@ -3265,9 +3436,9 @@ $tabBar.Add_Paint({
     $g = $e.Graphics; $g.SmoothingMode = 'AntiAlias'
     $g.Clear($cCard)
     Draw-Round $g (Rc 0 0 $s.Width $s.Height) (RGB 240 240 240) $null 1 $false (S 8)
-    $half = [int]($s.Width / 2)
-    $names = @('링크 생성', '링크 관리'); $keys = @('create', 'manage')
-    for ($i = 0; $i -lt 2; $i++) {
+    $half = [int]($s.Width / 3)
+    $names = @('링크 생성', '링크 관리', '클라이언트 점검'); $keys = @('create', 'manage', 'repair')
+    for ($i = 0; $i -lt 3; $i++) {
         $r = Rc (($i * $half) + (S 3)) (S 3) ($half - (S 6)) ($s.Height - (S 6))
         $on = ($script:tab -eq $keys[$i])
         if ($on) { Draw-Round $g $r $cCard $cBorder 1 $false (S 6) }
@@ -3279,7 +3450,7 @@ $tabBar.Add_Paint({
 $tabBar.Add_MouseClick({
     param($s, $e)
     if ($script:busy) { return }
-    if ($e.X -lt ($s.Width / 2)) { Switch-Tab 'create' } else { Switch-Tab 'manage' }
+    if ($e.X -lt ($s.Width / 3)) { Switch-Tab 'create' } elseif ($e.X -lt ($s.Width * 2 / 3)) { Switch-Tab 'manage' } else { Switch-Tab 'repair' }
 })
 
 # ---------------------------------------------------------------- 등록된 클라이언트 카드
@@ -3288,7 +3459,6 @@ $cardClients = New-Card
 $slotPanel = New-Object Windows.Forms.Panel
 $slotPanel.BackColor = $cBg
 Set-DoubleBuffered $slotPanel
-$slotPanel.AllowDrop = $true
 $cardClients.Controls.Add($slotPanel)
 
 function Test-SlotsExpanded { return $true }
@@ -3310,20 +3480,23 @@ $slotPanel.Add_Paint({
     $w = $s.Width; $hdrH = S 46
     $cl = @($script:clients); $cnt = $cl.Count
     Draw-Txt $g ('등록된 클라이언트 {0}/{1}' -f $cnt, $MaxClients) $fontBold (Rc (S 16) 0 (S 190) $hdrH) $cText
-    # 오른쪽 버튼: 추가 / 접기·펼치기
+    # 오른쪽 버튼: 자동 탐색 / 접기·펼치기
     $expanded = Test-SlotsExpanded
-    $aw = (S 130)
+    $aw = (S 90)
     $rA = Rc ($w - (S 16) - $aw) (S 10) $aw (S 26)
-    if ($cnt -ge $MaxClients) { Draw-MiniBtn $g $rA '＋ 클라이언트 추가' $cDash $cDash }
+    if ($cnt -ge $MaxClients) { Draw-MiniBtn $g $rA '자동 탐색' $cDash $cDash }
     else {
         Draw-Round $g $rA $cAccent $null 1 $false (S 6)
-        Draw-Txt $g '＋ 클라이언트 추가' $fontSmall (Rc ($rA.X + (S 1)) $rA.Y $rA.Width $rA.Height) ([Drawing.Color]::White) 'HorizontalCenter,VerticalCenter,SingleLine,NoPadding'
+        Draw-Txt $g '자동 탐색' $fontSmall (Rc ($rA.X + (S 1)) $rA.Y $rA.Width $rA.Height) ([Drawing.Color]::White) 'HorizontalCenter,VerticalCenter,SingleLine,NoPadding'
     }
     Add-Hit 'slot' $rA 'add'
     $rG = Rc ($rA.X - (S 8) - (S 140)) (S 10) (S 140) (S 26)
     $gFore = $cAccent; if (Test-SyncNeeded) { $gFore = $cDanger }
     Draw-MiniBtn $g $rG '동기화 순서 안내' $gFore $cDash
     Add-Hit 'slot' $rG 'guide'
+    $rL = Rc ($rG.X - (S 8) - (S 100)) (S 10) (S 100) (S 26)
+    Draw-MiniBtn $g $rL '링크 점검' $cAccent $cDash
+    Add-Hit 'slot' $rL 'lcheck'
     $gap = S 10; $slotH = S 196
     $slotW = [int](($w - 2 * (S 16) - 3 * $gap) / 4)
     for ($i = 0; $i -lt 4; $i++) {
@@ -3338,18 +3511,15 @@ $slotPanel.Add_Paint({
             elseif ($syncSt -eq 'need' -or $syncSt -eq 'update' -or $syncSt -eq 'newer') { Draw-Round $g $r $cNeedFill $cNeedLine 1.5 $false (S 10) }
             else { Draw-Round $g $r $cCard $cBorder 1 $false (S 10) }
             # 배지
-            $bc = $cOk; $bt = '링크'; if ($isSrc) { $bc = $cAccent; $bt = '원본' }
-            $bw1 = Draw-Badge $g ($x + (S 12)) ($hdrH + (S 10)) $bt $bc (S 46)
-            $bx2 = $x + (S 12) + $bw1 + (S 6)
-            if ($isSrc) {
-                $sver = $script:cver[$c.Path]
-                $bx3 = $bx2
-                if ($sver) { $bw2 = Draw-Badge $g $bx2 ($hdrH + (S 10)) $sver.Content $cAccent (S 46); $bx3 = $bx2 + $bw2 + (S 6) }
-            } else {
-                $bw2 = Draw-Badge $g $bx2 ($hdrH + (S 10)) (Get-SyncText $syncSt) (Get-SyncColor $syncSt) (S 46)
-                $bx3 = $bx2 + $bw2 + (S 6)
-            }
-            if ($c.Kind) { [void](Draw-Badge $g $bx3 ($hdrH + (S 10)) ([string]$c.Kind) (RGB 120 96 190) (S 46)) }
+            $bl = @(, @('링크', $cOk)); if ($isSrc) { $bl = @(, @('원본', $cAccent)) }
+            if (-not $isSrc) { $bl += , @((Get-SyncText $syncSt), (Get-SyncColor $syncSt)) }
+            elseif ($script:cver[$c.Path]) { $bl += , @($script:cver[$c.Path].Content, $cAccent) }
+            if ($c.Kind) { $bl += , @([string]$c.Kind, (RGB 120 96 190)) }
+            # 배지가 카드 폭을 넘으면 배지 안쪽 여백과 간격을 줄인다
+            $bw = ($bl.Count - 1) * (S 6); foreach ($b in $bl) { $bw += [Math]::Max((S 46), [Windows.Forms.TextRenderer]::MeasureText($b[0], $fontSmall).Width + (S 22)) }
+            $bm = 12; $bp = 22; $bg = 6; if ($bw -gt $slotW - (S 24)) { $bm = 8; $bp = 12; $bg = 3 }
+            $bx = $x + (S $bm)
+            foreach ($b in $bl) { $bx += (Draw-Badge $g $bx ($hdrH + (S 10)) $b[0] $b[1] (S 46) $bp) + (S $bg) }
             # 이름 + 수정
             $nmW = [Windows.Forms.TextRenderer]::MeasureText($c.Name, $fontTitle).Width
             $maxNm = $slotW - (S 24) - (S 70)
@@ -3463,12 +3633,12 @@ $gridPanel.Add_Paint({
     $gd = $script:grid
     $w = $s.Width
     if (-not $gd -or $gd.Cols.Count -eq 0) {
-        Draw-Txt $g '등록된 클라이언트가 없습니다. 위의 [＋ 클라이언트 추가]로 클라이언트를 찾아 등록하세요.' $fontBase (Rc 0 0 $w $s.Height) $cSub 'HorizontalCenter,VerticalCenter,SingleLine'
+        Draw-Txt $g '등록된 클라이언트가 없습니다. 위의 [자동 탐색]으로 클라이언트를 찾아 등록하세요.' $fontBase (Rc 0 0 $w $s.Height) $cSub 'HorizontalCenter,VerticalCenter,SingleLine'
         return
     }
     $labW = S 200; $headH = S 78; $rowH = S 56
     $n = $gd.Cols.Count
-    $colW = [int](($w - $labW) / $n)
+    $colW = [int][Math]::Floor(($w - $labW) / $n)
     Draw-Txt $g '폴더' $fontBase (Rc (S 8) (S 4) ($labW - (S 8)) (S 30)) $cSub 'Left,VerticalCenter,SingleLine'
     # 동기화 필요·업데이트 클라이언트 열: 머리부터 마지막 칸까지 연한 빨강 배경 (칸 색은 그대로)
     for ($ci = 0; $ci -lt $n; $ci++) {
@@ -3752,11 +3922,14 @@ function Switch-Tab([string]$name) {
     $script:tab = $name
     foreach ($c in $createCtls) { $c.Visible = ($name -eq 'create') }
     foreach ($c in $manageCtls) { $c.Visible = ($name -eq 'manage') }
+    foreach ($c in $repairCtls) { $c.Visible = ($name -eq 'repair') }
     $tabBar.Invalidate()
     if ($name -eq 'manage') {
         Refresh-Manage $true
         $script:manageShown = $true
     }
+    # 점검 결과는 유지하고, 다른 탭에서 바뀌었을 수 있는 배지(원본/링크/일반)만 다시 확인한다
+    if ($name -eq 'repair') { Update-CheckBadges; Update-RepairView 'client' }
     Fit-Window
 }
 
@@ -3830,8 +4003,8 @@ function Show-NameDialog([string]$title, [string]$prompt, [string]$default, [str
     $dg.AcceptButton = $btnOk; $dg.CancelButton = $btnCancel
     $btnOk.Add_Click({
         $n = $script:nd.Txt.Text.Trim()
-        if (-not $n) { [void][Windows.Forms.MessageBox]::Show($script:nd.Form, '이름을 입력해 주세요.', '이름', 'OK', 'Information'); return }
-        if ($script:nd.Taken | Where-Object { $_ -ieq $n }) { [void][Windows.Forms.MessageBox]::Show($script:nd.Form, '이미 사용 중인 이름입니다.', '이름', 'OK', 'Information'); return }
+        if (-not $n) { [void][WWCLMsg]::Show($script:nd.Form, '이름을 입력해 주세요.', '이름', 'OK', 'Information'); return }
+        if ($script:nd.Taken | Where-Object { $_ -ieq $n }) { [void][WWCLMsg]::Show($script:nd.Form, '이미 사용 중인 이름입니다.', '이름', 'OK', 'Information'); return }
         $script:nd.Result = $n
         $script:nd.Form.DialogResult = [Windows.Forms.DialogResult]::OK
     })
@@ -3860,8 +4033,8 @@ function Show-ClientEditDialog($c, [string[]]$taken) {
     $dg.AcceptButton = $btnOk; $dg.CancelButton = $btnCancel
     $btnOk.Add_Click({
         $n = $script:ed.Txt.Text.Trim()
-        if (-not $n) { [void][Windows.Forms.MessageBox]::Show($script:ed.Form, '이름을 입력해 주세요.', '이름', 'OK', 'Information'); return }
-        if ($script:ed.Taken | Where-Object { $_ -ieq $n }) { [void][Windows.Forms.MessageBox]::Show($script:ed.Form, '이미 사용 중인 이름입니다.', '이름', 'OK', 'Information'); return }
+        if (-not $n) { [void][WWCLMsg]::Show($script:ed.Form, '이름을 입력해 주세요.', '이름', 'OK', 'Information'); return }
+        if ($script:ed.Taken | Where-Object { $_ -ieq $n }) { [void][WWCLMsg]::Show($script:ed.Form, '이미 사용 중인 이름입니다.', '이름', 'OK', 'Information'); return }
         $script:ed.Result = @{ Name = $n; Kind = (Get-KindFromRadios $script:ed.Kr) }
         $script:ed.Form.DialogResult = [Windows.Forms.DialogResult]::OK
     })
@@ -3918,7 +4091,7 @@ function Show-RegisterDialog($entries) {
         $kr = New-KindRadios $box 86 76 $kAuto
         $kh = '자동 판정 불가 · 직접 선택하세요 (런처 설정·기록 없음)'; if ($kAuto) { $kh = '자동 판정: ' + $kAuto + ' (' + (Get-KRKindSrcText $en.Path) + ')' }
         $hint = New-DlgLabel '' $cSub; $hint.Font = $fontSmall
-        if ($hasSrc) { $hint.Text = '원본은 이미 등록되어 있습니다. 바꾸려면 기존 원본을 [제거]한 뒤 등록하세요.' }
+        if ($hasSrc) { $hint.Text = '원본은 이미 등록되어 있습니다. 바꾸려면 기존 원본을 [목록에서 제거]한 뒤 등록하세요.' }
         elseif ($stx -and $stx.Exe -and -not $verOk) { $hint.Text = '버전 정보를 확인할 수 없는 클라이언트는 원본이 될 수 없습니다.' }
         elseif (-not $canSrc) { $hint.Text = '런처와 클라이언트가 모두 있고 실제 폴더를 가진 클라이언트만 원본이 될 수 있습니다.' }
         else { $hint.Text = '원본은 1개만 지정할 수 있습니다. 링크가 가리킬 실제 파일이 있는 클라이언트입니다.' }
@@ -3937,19 +4110,19 @@ function Show-RegisterDialog($entries) {
         $res = @(); $names = @(); $srcCnt = 0
         foreach ($r in $script:rd.Rows) {
             $n = $r.Txt.Text.Trim()
-            if (-not $n) { [void][Windows.Forms.MessageBox]::Show($script:rd.Form, '이름을 입력해 주세요.', '등록', 'OK', 'Information'); return }
-            if ($names | Where-Object { $_ -ieq $n }) { [void][Windows.Forms.MessageBox]::Show($script:rd.Form, ('같은 이름이 있습니다: ' + $n), '등록', 'OK', 'Information'); return }
-            if ($script:clients | Where-Object { $_.Name -ieq $n }) { [void][Windows.Forms.MessageBox]::Show($script:rd.Form, ('이미 사용 중인 이름입니다: ' + $n), '등록', 'OK', 'Information'); return }
+            if (-not $n) { [void][WWCLMsg]::Show($script:rd.Form, '이름을 입력해 주세요.', '등록', 'OK', 'Information'); return }
+            if ($names | Where-Object { $_ -ieq $n }) { [void][WWCLMsg]::Show($script:rd.Form, ('같은 이름이 있습니다: ' + $n), '등록', 'OK', 'Information'); return }
+            if ($script:clients | Where-Object { $_.Name -ieq $n }) { [void][WWCLMsg]::Show($script:rd.Form, ('이미 사용 중인 이름입니다: ' + $n), '등록', 'OK', 'Information'); return }
             $names += $n
             $role = 'link'; if ($r.RbSrc.Checked) { $role = 'src'; $srcCnt++ }
             $res += @{ Path = $r.Path; Name = $n; Role = $role; Kind = (Get-KindFromRadios $r.Kr) }
         }
-        if ($srcCnt -gt 1) { [void][Windows.Forms.MessageBox]::Show($script:rd.Form, '원본은 1개만 지정할 수 있습니다.', '등록', 'OK', 'Information'); return }
+        if ($srcCnt -gt 1) { [void][WWCLMsg]::Show($script:rd.Form, '원본은 1개만 지정할 수 있습니다.', '등록', 'OK', 'Information'); return }
         $kinds = @(); foreach ($c in $script:clients) { if ($c.Kind) { $kinds += [string]$c.Kind } }
         foreach ($x in $res) {
             if ($x.Kind -and ($kinds -contains $x.Kind)) {
                 $akm = (('종류 [{0}] 은(는) 이미 등록되었거나 중복 선택되었습니다.' + "`r`n" + '같은 종류의 클라이언트가 둘 이상이면 서로 섞일 수 있습니다. 그래도 등록할까요?') -f $x.Kind)
-                $ak = [Windows.Forms.MessageBox]::Show($script:rd.Form, $akm, '종류 중복', 'YesNo', 'Warning', 'Button2')
+                $ak = [WWCLMsg]::Show($script:rd.Form, $akm, '종류 중복', 'YesNo', 'Warning', 'Button2')
                 if ($ak -ne 'Yes') { return }
                 break
             }
@@ -3966,7 +4139,7 @@ function Show-RegisterDialog($entries) {
 # 등록 처리 (슬롯 수 확인 → 이름/역할 정하기 → 저장)
 function Start-Register($paths, $suggest, [bool]$fromScan = $false) {
     $left = $MaxClients - $script:clients.Count
-    if ($left -le 0) { Show-Warn ('클라이언트는 최대 {0}개까지 등록할 수 있습니다. 먼저 [제거]로 자리를 비워 주세요.' -f $MaxClients) '알림'; return $false }
+    if ($left -le 0) { Show-Warn ('클라이언트는 최대 {0}개까지 등록할 수 있습니다. 먼저 [목록에서 제거]로 자리를 비워 주세요.' -f $MaxClients) '알림'; return $false }
     $entries = @()
     foreach ($p in $paths) {
         $st = Get-State $p
@@ -4006,7 +4179,7 @@ function Start-Register($paths, $suggest, [bool]$fromScan = $false) {
             if ($cau) {
                 # 탐색 창에서 고른 항목은 체크할 때 이미 확인했으므로 다시 묻지 않는다
                 if (-not $fromScan) {
-                    $ca = [Windows.Forms.MessageBox]::Show($form, ($r.Name + "`r`n" + $cau.Msg), [string]$cau.Tag, 'YesNo', 'Warning', 'Button2')
+                    $ca = [WWCLMsg]::Show($form, ($r.Name + "`r`n" + $cau.Msg), [string]$cau.Tag, 'YesNo', 'Warning', 'Button2')
                     if ($ca -ne 'Yes') { Log ('[등록 취소] {0}  ({1})  {2}' -f $r.Name, $cau.Tag, $r.Path); continue }
                 }
                 if ($cau.Tag -eq '업데이트 필요') { $forcedLower = $true }
@@ -4036,7 +4209,7 @@ function Offer-Register([string]$srcRoot, [string]$dstRoot) {
         $list += $e.P; $sug[$e.P] = $e.S; $lines += ('- {0}: {1}' -f $e.L, $e.P)
     }
     if ($list.Count -eq 0) { return }
-    $ans = [Windows.Forms.MessageBox]::Show(("링크 관리 목록에 등록할까요?`r`n`r`n" + ($lines -join "`r`n")), '링크 관리에 등록', 'YesNo', 'Question')
+    $ans = [WWCLMsg]::Show(("링크 관리 목록에 등록할까요?`r`n`r`n" + ($lines -join "`r`n")), '링크 관리에 등록', 'YesNo', 'Question')
     if ($ans -ne 'Yes') { return }
     [void](Start-Register $list $sug)
 }
@@ -4146,7 +4319,9 @@ function Show-ScanDialog([string]$Mode = 'register', [string]$BaseGame = '', [bo
         $g = $e.Graphics; $g.SmoothingMode = 'AntiAlias'
         $g.Clear($p.BackColor)
         if ($script:sd.Idle) {
-            $segs = @(@{ T = '탐색 시작'; K = 'btn'; C = $cAccent }, @{ T = '으로 저장소 전체를 스캔합니다. 결과가 없으면 [찾아보기] 또는 폴더 드롭으로 수동 추가해주세요.'; A = $true })
+            # 링크 관리 탭에는 [폴더 찾기] 버튼이 없다
+            $how = '[폴더 찾기] 또는 폴더 드롭으로'; if ($script:sd.Mode -eq 'register') { $how = '링크 관리 탭에 폴더를 드롭해' }
+            $segs = @(@{ T = '탐색 시작'; K = 'btn'; C = $cAccent }, @{ T = ('으로 저장소 전체를 스캔합니다. 결과가 없으면 ' + $how + ' 수동 추가해주세요.'); A = $true })
             Draw-Segs $g $segs 0 ([int](($p.Height - (S 24)) / 2)) $cSub
         } else {
             $r = New-Object Drawing.Rectangle(0, 0, $p.Width, $p.Height)
@@ -4170,7 +4345,7 @@ function Show-ScanDialog([string]$Mode = 'register', [string]$BaseGame = '', [bo
     Set-DoubleBuffered $sd.List
     [void](Add-DlgControl $dg $sd.List 16 180 848 370)
 
-    $regText = '선택 항목 등록'; if ($Mode -eq 'pick') { $regText = '이 폴더 선택' }
+    $regText = '선택 항목 등록'; if ($Mode -eq 'pick') { $regText = '이 폴더 선택' } elseif ($Mode -eq 'check') { $regText = '점검 목록에 추가' }
     $sd.BtnReg = New-Button $regText $true $dg; $sd.BtnReg.Font = $fontBold
     $btnClose = New-Button '닫기' $false $dg
     [void](Add-DlgControl $dg $sd.BtnReg 16 564 150 38)
@@ -4202,12 +4377,19 @@ function Show-ScanDialog([string]$Mode = 'register', [string]$BaseGame = '', [bo
     }
 
     # ---- 보조 함수 (스크립트 범위 변수 $script:sd 사용)
-    $script:sdSlotsLeft = { $MaxClients - $script:clients.Count }
+    $script:sdSlotsLeft = { if ($script:sd.Mode -eq 'check') { 999 } else { $MaxClients - $script:clients.Count } }
     $script:sdUpdateTexts = {
         $left = & $script:sdSlotsLeft
         if ($script:sd.Mode -eq 'pick') {
             $script:sd.LblList.Text = ('찾은 클라이언트 {0}개' -f $script:sd.Rows.Count)
             $script:sd.List.Invalidate()
+            return
+        }
+        if ($script:sd.Mode -eq 'check') {
+            $cnt = @($script:sd.Rows | Where-Object { $_.Checked }).Count
+            $script:sd.Notice.Text = 'ⓘ  체크한 클라이언트를 점검 목록에 추가합니다. 링크 관리에는 등록되지 않습니다.'
+            $script:sd.LblList.Text = ('찾은 클라이언트 {0}개   (선택 {1})' -f $script:sd.Rows.Count, $cnt)
+            $script:sd.BtnClr.Enabled = ($cnt -gt 0); $script:sd.List.Invalidate()
             return
         }
         $script:sd.Notice.Text = ('ⓘ  클라이언트는 최대 {0}개(원본 1개 + 링크 {1}개)까지 등록·관리할 수 있습니다.     현재 등록 {2}개 · 추가 가능 {3}개' -f $MaxClients, ($MaxClients - 1), $script:clients.Count, $left)
@@ -4217,6 +4399,16 @@ function Show-ScanDialog([string]$Mode = 'register', [string]$BaseGame = '', [bo
         $script:sd.List.Invalidate()
     }
     $script:sdRefreshRoles = {
+        if ($script:sd.Mode -eq 'check') {
+            foreach ($r in $script:sd.Rows) {
+                $r.Role = ''; $r.Sub = ''; $r.NoPick = $false; $r.NoPickMsg = ''; $r.Tag = '추가 가능'; $r.Lvl = 'ok'
+                if ($r.Flat) { $r.Tag = '구조 다름'; $r.Sub = '구버전 Steam · 점검 불가'; $r.Lvl = 'bad'; $r.NoPick = $true }
+                elseif ($r.Already) { $r.Tag = '추가됨'; $r.Sub = '이미 점검 목록에 있음'; $r.Lvl = 'bad' }
+                elseif (-not $r.An -or -not ($r.An.Exe -or $r.An.Part)) { $r.Tag = '클라이언트 없음'; $r.Sub = '점검할 게임 파일이 없음'; $r.Lvl = 'bad'; $r.NoPick = $true }
+                if ($r.NoPick) { $r.Checked = $false }
+            }
+            return
+        }
         if ($script:sd.Mode -eq 'pick') {
             # 원본 후보 순위: 1) 버전이 높은 쪽  2) 다른 클라이언트가 이미 연결해 쓰는 쪽(연결 수 많은 쪽)  3) 용량이 큰 쪽
             #  셋 다 같은 후보가 둘 이상이면 자동 추천 대신 '원본 후보'로 표시하고 직접 선택하게 함
@@ -4345,7 +4537,8 @@ function Show-ScanDialog([string]$Mode = 'register', [string]$BaseGame = '', [bo
         $key = $st.Root.ToLowerInvariant()
         if ($script:sd.Seen.ContainsKey($key)) { return $false }
         $script:sd.Seen[$key] = $true
-        $already = [bool]($script:clients | Where-Object { (Get-NormPath $_.Path) -ieq (Get-NormPath $st.Root) })
+        $regd = $script:clients; if ($script:sd.Mode -eq 'check') { $regd = $script:checks }
+        $already = [bool]($regd | Where-Object { (Get-NormPath $_.Path) -ieq (Get-NormPath $st.Root) })
         $an = Get-ClientAnalysis $st.Root $script:sd.BaseGame
         $row = @{ Root = $st.Root; An = $an; Already = $already; Flat = $false; NoPick = $false; Checked = $false; Role = ''; Tag = ''; Sub = ''; Lvl = '' }
         $left = & $script:sdSlotsLeft
@@ -4399,7 +4592,7 @@ function Show-ScanDialog([string]$Mode = 'register', [string]$BaseGame = '', [bo
             if ($script:sd.Mode -eq 'pick') { Draw-Radio $g (Rc $x0[0] ($y + (S 29)) (S 20) (S 20)) ([bool]$r.Checked) ([bool]($isFlat -or $r.NoPick)) }
             elseif ($dim -or $isFlat -or $r.NoPick) { Draw-Round $g (Rc $x0[0] ($y + (S 29)) (S 18) (S 18)) (RGB 242 242 242) (RGB 205 205 205) 1.5 $false (S 4) }
             else { Draw-Check $g (Rc $x0[0] ($y + (S 29)) (S 18) (S 18)) ([bool]$r.Checked) }
-            Draw-Txt $g $r.Root $fontPath (Rc $x0[1] ($y + (S 6)) ($x0[2] - $x0[1] - (S 10)) ($script:sdRowH - (S 12))) $tc 'Left,Top,WordBreak,EndEllipsis'
+            Draw-Txt $g (Get-WrappedPath ([string]$r.Root) $fontPath ($x0[2] - $x0[1] - (S 10)) 3) $fontPath (Rc $x0[1] ($y + (S 6)) ($x0[2] - $x0[1] - (S 10)) ($script:sdRowH - (S 12))) $tc 'Left,Top,WordBreak,EndEllipsis'
             $an = $r.An
             if ($isFlat) {
                 Draw-Txt $g '구버전 Steam 구조 (launcher.exe 없음)' $fontBase (Rc $x0[2] ($y + (S 6)) ($x0[4] - $x0[2] - (S 10)) ($script:sdRowH - (S 12))) $cSub 'Left,Top,WordBreak,EndEllipsis'
@@ -4497,7 +4690,7 @@ function Show-ScanDialog([string]$Mode = 'register', [string]$BaseGame = '', [bo
             if ($cnt -ge $left) { $script:sd.LblMsg.Text = ('최대 {0}개까지만 등록할 수 있어 더 선택할 수 없습니다.' -f $MaxClients); return }
         }
         if (-not $r.Checked -and $r.Caution -and ($r.CautionOk -ne $r.Caution)) {
-            $ca = [Windows.Forms.MessageBox]::Show($script:sd.Form, [string]$r.Caution, [string]$r.Tag, 'YesNo', 'Warning', 'Button2')
+            $ca = [WWCLMsg]::Show($script:sd.Form, [string]$r.Caution, [string]$r.Tag, 'YesNo', 'Warning', 'Button2')
             if ($ca -ne 'Yes') { return }
             $r.CautionOk = $r.Caution
         }
@@ -4528,6 +4721,11 @@ function Show-ScanDialog([string]$Mode = 'register', [string]$BaseGame = '', [bo
             $script:sd.Picked = $pk[0].Root; $script:sd.Form.Close(); return
         }
         $sel = @($script:sd.Rows | Where-Object { $_.Checked -and -not $_.Already })
+        if ($script:sd.Mode -eq 'check') {
+            if ($sel.Count -eq 0) { $script:sd.LblMsg.Text = '추가할 항목을 체크해 주세요.'; return }
+            [void](Add-CheckClients @($sel | ForEach-Object { @{ Path = $_.Root; Name = ''; Kind = '' } }))
+            $script:sd.Form.Close(); return
+        }
         if ($sel.Count -eq 0) { $script:sd.LblMsg.Text = '등록할 항목을 체크해 주세요.'; return }
         $sug = @{}
         foreach ($r in $sel) { $sug[$r.Root] = $r.Role }
@@ -4587,7 +4785,7 @@ function Show-ScanDialog([string]$Mode = 'register', [string]$BaseGame = '', [bo
 # ---------------------------------------------------------------- 링크 생성 탭: 탐색 (1개 선택)
 
 foreach ($side in 'src', 'dst') {
-    $sb = New-Button '자동 탐색' $false $sides[$side].Card
+    $sb = New-Button '자동 탐색' $true $sides[$side].Card
     $sb.Name = $side
     $sides[$side].Scan = $sb
     $sb.Add_Click({ param($s, $e) Invoke-ScanPick $s.Name })
@@ -4606,8 +4804,9 @@ function Invoke-ScanPick([string]$side) {
 function Handle-SlotHit($h) {
     switch ($h.A) {
         'guide' { Show-GuideWindow $false }
+        'lcheck' { Show-LinkCheckDialog }
         'add' {
-            if ($script:clients.Count -ge $MaxClients) { Show-Warn ('클라이언트는 최대 {0}개까지 등록할 수 있습니다. 먼저 [제거]로 자리를 비워 주세요.' -f $MaxClients) '알림'; return }
+            if ($script:clients.Count -ge $MaxClients) { Show-Warn ('클라이언트는 최대 {0}개까지 등록할 수 있습니다. 먼저 [목록에서 제거]로 자리를 비워 주세요.' -f $MaxClients) '알림'; return }
             $script:pendingGuide = $false
             [void](Show-ScanDialog)
             if ($script:pendingGuide) { $script:pendingGuide = $false; $script:gwSeenUpd = $true; Show-GuideWindow $true 'update' }
@@ -4621,7 +4820,7 @@ function Handle-SlotHit($h) {
                 if ($er.Kind) { foreach ($o in $script:clients) { if ($o.Path -ne $c.Path -and $o.Kind -eq $er.Kind) { $dupK = $true } } }
                 if ($dupK) {
                     $dkm = (('종류 [{0}] 은(는) 이미 다른 클라이언트에 지정되어 있습니다.' + "`r`n" + '같은 종류가 둘 이상이면 서로 섞일 수 있습니다. 그래도 적용할까요?') -f $er.Kind)
-                    if ([Windows.Forms.MessageBox]::Show($dkm, '종류 중복', 'YesNo', 'Warning', 'Button2') -ne 'Yes') { return }
+                    if ([WWCLMsg]::Show($dkm, '종류 중복', 'YesNo', 'Warning', 'Button2') -ne 'Yes') { return }
                 }
                 $old = $c.Name; $oldK = [string]$c.Kind
                 $c.Name = $er.Name; $c.Kind = $er.Kind
@@ -4633,7 +4832,7 @@ function Handle-SlotHit($h) {
         }
         'remove' {
             $c = $script:clients[$h.I]
-            $ans = [Windows.Forms.MessageBox]::Show(("[{0}] 을(를) 목록에서 제거합니다.`r`n폴더나 링크는 변경되지 않고, 이 도구의 관리 목록에서만 빠집니다.`r`n`r`n계속할까요?" -f $c.Name), '제거 확인', 'YesNo', 'Question', 'Button2')
+            $ans = [WWCLMsg]::Show(("[{0}] 을(를) 목록에서 제거합니다.`r`n폴더나 링크는 변경되지 않고, 이 도구의 관리 목록에서만 빠집니다.`r`n`r`n계속할까요?" -f $c.Name), '제거 확인', 'YesNo', 'Question', 'Button2')
             if ($ans -ne 'Yes') { return }
             $script:clients = @(Sort-Clients @($script:clients | Where-Object { $_.Path -ne $c.Path }))
             $script:sel = @{}
@@ -4646,29 +4845,7 @@ $slotPanel.Add_MouseClick({
     if ($script:busy) { return }
     foreach ($h in @($script:slotHits)) { if ($h.R.Contains($e.Location)) { Handle-SlotHit $h; break } }
 })
-$slotPanel.Add_HandleCreated({ param($s, $e) [WWCLNative]::AllowDropMessages($s.Handle) })
-$slotPanel.Add_DragEnter({ param($s, $e) if ($e.Data.GetDataPresent([Windows.Forms.DataFormats]::FileDrop) -and -not $script:busy) { $e.Effect = [Windows.Forms.DragDropEffects]::Copy } })
-$slotPanel.Add_DragDrop({
-    param($s, $e)
-    if ($script:busy) { return }
-    $f = $e.Data.GetData([Windows.Forms.DataFormats]::FileDrop)
-    if (-not $f) { return }
-    $paths = @()
-    foreach ($x in $f) { $p = [string]$x; if (Test-Path -LiteralPath $p -PathType Leaf) { $p = Split-Path $p -Parent }; $paths += $p }
-    [void](Start-Register $paths @{})
-})
-$cardClients.AllowDrop = $true
-$cardClients.Add_HandleCreated({ param($s, $e) [WWCLNative]::AllowDropMessages($s.Handle) })
-$cardClients.Add_DragEnter({ param($s, $e) if ($e.Data.GetDataPresent([Windows.Forms.DataFormats]::FileDrop) -and -not $script:busy) { $e.Effect = [Windows.Forms.DragDropEffects]::Copy } })
-$cardClients.Add_DragDrop({
-    param($s, $e)
-    if ($script:busy) { return }
-    $f = $e.Data.GetData([Windows.Forms.DataFormats]::FileDrop)
-    if (-not $f) { return }
-    $paths = @()
-    foreach ($x in $f) { $p = [string]$x; if (Test-Path -LiteralPath $p -PathType Leaf) { $p = Split-Path $p -Parent }; $paths += $p }
-    [void](Start-Register $paths @{})
-})
+foreach ($c in $slotPanel, $cardClients) { Add-FileDrop $c { param($f) [void](Start-Register (Get-DropFolders $f) @{}) } }
 
 # ---------------------------------------------------------------- 링크 현황 칸 선택
 
@@ -4764,7 +4941,7 @@ function Invoke-ManageConnect {
     if ($vnotes) { $lines += $vnotes }
     if ($todo -eq 0) { Show-Warn '할 일이 없습니다 (선택한 칸이 모두 이미 연결되어 있음).' '알림'; return }
     $msg = ("원본 [{0}] 기준으로 다음 링크를 구성합니다.`r`n`r`n{1}`r`n기존 폴더는 삭제하지 않고 _backup 으로 보관합니다.`r`n계속할까요?" -f $srcCl.Name, ($lines -join "`r`n"))
-    $ans = [Windows.Forms.MessageBox]::Show($msg, '링크 확인', 'YesNo', 'Warning', 'Button2')
+    $ans = [WWCLMsg]::Show($msg, '링크 확인', 'YesNo', 'Warning', 'Button2')
     if ($ans -ne 'Yes') { return }
     Set-Busy $true
     try {
@@ -4801,10 +4978,10 @@ function Invoke-ManageConnect {
                 $syncSt = 'ok'
                 try { $syncSt = Get-SyncState (Get-ClientVersion $ss.Game) (Get-ClientVersion $t.Ds.Game) } catch { }
                 if ($syncSt -eq 'need') {
-                    [void][Windows.Forms.MessageBox]::Show(("[{0}] 원본과 버전이 달라 '동기화 필요' 상태입니다.`r`n`r`n런처를 실행하지 말고, 먼저 [업데이트 후 동기화]를 진행해 주세요.`r`n런처를 먼저 실행하면 원본이 손상될 수 있습니다." -f $t.Name), '업데이트 후 동기화', 'OK', 'Warning')
+                    [void][WWCLMsg]::Show(("[{0}] 원본과 버전이 달라 '동기화 필요' 상태입니다.`r`n`r`n런처를 실행하지 말고, 먼저 [업데이트 후 동기화]를 진행해 주세요.`r`n런처를 먼저 실행하면 원본이 손상될 수 있습니다." -f $t.Name), '업데이트 후 동기화', 'OK', 'Warning')
                     continue
                 }
-                $qa = [Windows.Forms.MessageBox]::Show(("[{0}] 런처를 지금 실행할까요?`r`n실행 후 [게임 복구]까지 진행해 무결성 검사를 마치세요." -f $t.Name), '런처 실행', 'YesNo', 'Question', 'Button2')
+                $qa = [WWCLMsg]::Show(("[{0}] 런처를 지금 실행할까요?`r`n실행 후 [게임 복구]까지 진행해 무결성 검사를 마치세요." -f $t.Name), '런처 실행', 'YesNo', 'Question', 'Button2')
                 if ($qa -eq 'Yes') { Start-Process explorer.exe -ArgumentList ('"' + $le + '"'); Log ('[런처 실행] ' + $le) }
             }
         }
@@ -4956,7 +5133,7 @@ function Invoke-UnlinkCells($cells, [string]$tag, [string]$title) {
         $note = "`r`n`r`n해당 리소스는 없어지므로 필요하면 런처에서 [게임 복구] 등으로 새로 받아야 합니다" + $bigTxt + '.'
     }
     if ($mode -eq 'restore') { $note = "`r`n`r`n백업 리소스가 구버전일 경우 버전 표기와 리소스 버전이 일치하지 않는 문제가 생길 수 있습니다.`r`n링크 해제가 완료되면 런처의 [게임 복구]를 통해 해결할 수 있습니다." }
-    $ans = [Windows.Forms.MessageBox]::Show(("다음 항목을 처리합니다.`r`n`r`n" + ($lines -join "`r`n") + $note + "`r`n`r`n계속할까요?"), $title, 'YesNo', 'Warning', 'Button2')
+    $ans = [WWCLMsg]::Show(("다음 항목을 처리합니다.`r`n`r`n" + ($lines -join "`r`n") + $note + "`r`n`r`n계속할까요?"), $title, 'YesNo', 'Warning', 'Button2')
     if ($ans -ne 'Yes') { return }
 
     Set-Busy $true
@@ -5049,7 +5226,7 @@ function Invoke-ManageClean {
     $txt = ($cands | ForEach-Object { '- [{0}] {1}  ({2})' -f $_.Name, $_.Path, (Format-Size $_.Bytes) }) -join "`r`n"
     $msg = "다음 백업 폴더를 영구 삭제합니다 (휴지통으로 가지 않음).`r`n런처 실행과 [게임 복구]를 확인한 뒤에만 진행하세요.`r`n`r`n$txt"
     if ($skipped.Count -gt 0) { $msg += "`r`n`r`n제외(원래 폴더가 링크 상태가 아님):`r`n" + ($skipped -join "`r`n") }
-    $ans = [Windows.Forms.MessageBox]::Show(($msg + "`r`n`r`n계속할까요?"), '백업 삭제 확인', 'YesNo', 'Warning', 'Button2')
+    $ans = [WWCLMsg]::Show(($msg + "`r`n`r`n계속할까요?"), '백업 삭제 확인', 'YesNo', 'Warning', 'Button2')
     if ($ans -ne 'Yes') { return }
     Set-Busy $true
     try {
@@ -5086,6 +5263,23 @@ function Get-HoldInfo([string]$game) {
     return $r
 }
 
+# 대상이 원본에 링크한 품질 중, 원본의 번들 버전이 원본 최신(앞 두 자리)보다 낮은 것. 반환: @( @{ Key; Version } )
+function Get-SourceLag([string]$srcGame, [string]$dstGame, $sv, $srcVer) {
+    $lag = @()
+    foreach ($q in 'UHD', 'HD', 'SD') {
+        if (-not $sv.Bundles.ContainsKey($q)) { continue }
+        $it = Get-ItemByKey $q
+        $li = Get-LinkInfo (Join-Path $dstGame $it.Sub)
+        if ($li.Kind -ne 'link') { continue }
+        if ((Get-NormPath $li.Target) -ine (Get-NormPath (Join-Path $srcGame $it.Sub))) { continue }
+        $v = [version]$sv.Bundles[$q]
+        if ($v.Major -lt $srcVer.Major -or ($v.Major -eq $srcVer.Major -and $v.Minor -lt $srcVer.Minor)) {
+            $lag += @{ Key = $q; Version = $sv.Bundles[$q] }
+        }
+    }
+    return $lag
+}
+
 # 동기화 대상 수집. 반환: @{ Ok; Msg; Ss; Sv; SrcVer; Work; Notes; Dirs }
 function Get-SyncWork($srcCl) {
     $o = @{ Ok = $false; Msg = ''; Ss = $null; Sv = $null; SrcVer = $null; Work = @(); Notes = @(); Dirs = @() }
@@ -5109,12 +5303,18 @@ function Get-SyncWork($srcCl) {
             $o.Notes += ('[{0}] 대상 버전({1})이 원본({2})보다 높아 건너뜀. 원본을 먼저 업데이트하세요.' -f $cl.Name, $dv.Content, $srcVer.Content)
             continue
         }
+        # 원본의 해당 품질이 아직 업데이트되지 않았으면 이 클라이언트는 아무것도 바꾸지 않고 제외한다
+        $lag = @(Get-SourceLag $ss.Game $ds.Game $sv $srcVer)
+        if ($lag.Count -gt 0) {
+            $o.Work += @{ Cl = $cl; Ds = $ds; Dv = $dv; Edits = @(); Problems = @(); Lag = $lag; Pre = (Get-PreDownloadInfo $ds.Game); Hold = (Get-HoldInfo $ds.Game) }
+            continue
+        }
         $o.Dirs += $ds.Game
         $ed = @(Get-SyncEdits $ds.Game $sv)
         $pb = @(Test-SyncEdits $ds.Game $sv $ed)
         if (-not $dv) { $pb += 'launcherDownloadConfig.json 에서 버전을 읽을 수 없습니다.' }
         elseif ($ed.Count -eq 0 -and (Get-SyncState $srcVer $dv) -eq 'need') { $pb += ('버전({0})이 원본({1})과 다른데 수정할 항목을 찾지 못했습니다. JSON 구조가 달라졌을 수 있습니다.' -f $dv.Content, $srcVer.Content) }
-        $o.Work += @{ Cl = $cl; Ds = $ds; Dv = $dv; Edits = $ed; Problems = $pb; Pre = (Get-PreDownloadInfo $ds.Game); Hold = (Get-HoldInfo $ds.Game) }
+        $o.Work += @{ Cl = $cl; Ds = $ds; Dv = $dv; Edits = $ed; Problems = $pb; Lag = @(); Pre = (Get-PreDownloadInfo $ds.Game); Hold = (Get-HoldInfo $ds.Game) }
     }
     $o.Ok = $true
     return $o
@@ -5137,7 +5337,8 @@ function Update-SyncDialog {
     $sd = $script:sd
     $sd.Data = Get-SyncWork $sd.Src
     $todo = 0; $holds = 0; $probs = 0
-    foreach ($w in $sd.Data.Work) {
+    $active = @($sd.Data.Work | Where-Object { $_.Lag.Count -eq 0 })
+    foreach ($w in $active) {
         if ($w.Problems.Count -gt 0 -or $w.Pre.Unresolved) { $probs++ }
         elseif ($w.Edits.Count -gt 0 -or $w.Pre.Dirs.Count -gt 0) { $todo++ }
         if ($w.Hold.Dirs.Count -gt 0) { $holds++ }
@@ -5151,13 +5352,13 @@ function Update-SyncDialog {
     if ($sd.Cap) { $sd.Cap.Visible = $sd.B2.Enabled; if ($sd.Launched) { $sd.Cap.Text = '( 런처에서 진행 후 정상이면 눌러주세요 )' } else { $sd.Cap.Text = '( 눌러서 링크 런처를 실행합니다 )' } }
     # '다음 할 일' 안내 줄
     $names = @(); $unres = @(); $firstProb = ''
-    foreach ($w in $sd.Data.Work) {
+    foreach ($w in $active) {
         if ($w.Problems.Count -gt 0) { $names += $w.Cl.Name; if (-not $firstProb) { $firstProb = $w.Problems[0] } }
         if ($w.Pre.Unresolved) { $unres += $w.Cl.Name }
     }
     $gd = @{ Kind = 'b'; Lines = @() }
     if ($names.Count -gt 0) {
-        $gd.Kind = 'r'; $gd.Lines = @(('{0}: 자동으로 동기화할 수 없습니다. 아무것도 바꾸지 않았습니다.' -f ($names -join ', ')), $firstProb)
+        $gd.Kind = 'r'; $gd.Lines = @(('{0}: 자동으로 동기화할 수 없습니다.' -f ($names -join ', ')), $firstProb)
     } elseif ($unres.Count -gt 0) {
         $gd.Kind = 'r'; $gd.Lines = @(('{0}의 사전 다운로드로 보이는 데이터를 옮길 폴더를 찾지 못했습니다.' -f ($unres -join ', ')), '게임 폴더의 launcherDownload 폴더를 직접 확인하세요.')
     } elseif ($todo -gt 0) {
@@ -5168,12 +5369,31 @@ function Update-SyncDialog {
         $gd.Lines = @('다음 할 일  ·  확인이 끝났습니다. ③ 삭제로 백업을 지우면 마무리됩니다.')
     } elseif ($sd.Data.Work.Count -eq 0) {
         $gd.Lines = @('동기화할 링크 클라이언트가 없습니다. 링크를 연결한 뒤 사용하세요.')
+    } elseif ($active.Count -eq 0) {
+        $gd.Kind = 'r'; $gd.Lines = @('지금 동기화할 수 있는 클라이언트가 없습니다. 원본을 먼저 업데이트하세요.')
     } else {
-        $gd.Kind = 'g'; $gd.Lines = @('모든 클라이언트가 동기화되어 있습니다.', '마이너 업데이트로 인한 버전 차이는 게임 실행 시 자동 업데이트로 해결됩니다.')
+        $head = '모든 클라이언트가 동기화되어 있습니다.'
+        if ($active.Count -lt $sd.Data.Work.Count) { $head = '제외된 클라이언트를 뺀 나머지는 동기화되어 있습니다.' }
+        $gd.Kind = 'g'; $gd.Lines = @($head, '마이너 업데이트로 인한 버전 차이는 게임 실행 시 자동 업데이트로 해결됩니다.')
     }
     $sd.Guide = $gd
     if ($sd.Bar) { $sd.Bar.Invalidate() }
     $sd.Panel.Invalidate()
+}
+
+# ① 이 끝난 뒤 이번에 처리한 클라이언트만 링크 점검. 결과는 로그에 남기고, 해결 필수나 권장이 있을 때만 알린다
+function Invoke-SyncCheck($paths) {
+    if (@($paths).Count -eq 0) { return }
+    try {
+        $r = Get-RepairScan
+        $r.Rows = @($r.Rows | Where-Object { $paths -contains $_.Cl.Path })
+        Write-CheckLog 'link' $r
+        if ($r.Msg) { Show-Warn ("동기화 후 링크 점검을 하지 못했습니다.`r`n`r`n" + $r.Msg) '알림'; return }
+        $gr = @{ must = '해결 필수'; rec = '권장' }; $ls = @()
+        foreach ($row in $r.Rows) { foreach ($it in @($row.Check.Items | Where-Object { $gr[$_.Grade] })) { $ls += '- [{0}] ({1}) {2}' -f $row.Cl.Name, $gr[$it.Grade], $it.Title } }
+        $tip = ''; if (@($r.Rows | ForEach-Object { $_.Check.Items } | Where-Object { $_.Grade -eq 'must' }).Count -eq 0) { $tip = "`r`n`r`n권장 항목은 게임이 정상 실행되면 그대로 두어도 됩니다." }
+        if ($ls.Count -gt 0) { Show-Warn ("동기화한 클라이언트를 링크 점검한 결과, 확인할 항목이 있습니다.`r`n`r`n" + ($ls -join "`r`n") + $tip + "`r`n`r`n동기화 창을 닫고 [링크 관리]의 [링크 점검]에서 확인하세요. 수정한 뒤에는 동기화 창을 다시 열어 이어서 진행할 수 있습니다.") '동기화 후 링크 점검' }
+    } catch { Log ('[동기화 후 링크 점검] 오류: ' + $_.Exception.Message) }
 }
 
 # ① 동기화 진행: JSON 버전 값 수정 + 사전 다운로드 비활성화(보관 폴더로 이동)
@@ -5182,16 +5402,20 @@ function Invoke-SyncStep1 {
     $run = Get-RunningConflicts $d.Dirs
     if ($run.Count -gt 0) { Show-Warn ($SyncMsgRunning + "`r`n`r`n" + ($run -join ', ')); return }
     $msg = "링크 클라이언트의 설정을 수정하여 강제 업데이트를 막습니다.`r`n사전 다운로드가 있을 경우 임시 폴더로 옮겨 비활성화합니다.`r`n수정 전의 설정값 파일과 사전 다운로드 파일은 각 게임 폴더의 \backup_sync_* 에 백업합니다.`r`n`r`n계속할까요?"
-    $ans = [Windows.Forms.MessageBox]::Show($msg, '동기화 진행', 'YesNo', 'Warning', 'Button2')
+    $ans = [WWCLMsg]::Show($msg, '동기화 진행', 'YesNo', 'Warning', 'Button2')
     if ($ans -ne 'Yes') { return }
     $form.UseWaitCursor = $true
     try {
         Start-LogFile 'sync'
         Log ''; Log ('[업데이트 후 동기화] 시작 (원본 버전 {0})' -f $d.SrcVer.Content)
         $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-        $okAll = $true
+        $okAll = $true; $synced = @()
         foreach ($w in $d.Work) {
             Log ('[{0}]' -f $w.Cl.Name)
+            if ($w.Lag.Count -gt 0) {
+                Log ('  [제외] 원본의 {0} 미업데이트. 아무것도 바꾸지 않았습니다.' -f (($w.Lag | ForEach-Object { '{0}({1})' -f $_.Key, $_.Version }) -join ', '))
+                continue
+            }
             if ($w.Problems.Count -gt 0) {
                 $okAll = $false
                 Log '  [건너뜀] 자동으로 수정할 수 없는 상태입니다. 아무것도 바꾸지 않았습니다.'
@@ -5219,6 +5443,7 @@ function Invoke-SyncStep1 {
                 }
                 $chk = @(Test-SyncEdits $w.Ds.Game $d.Sv)
                 if ($chk.Count -gt 0) { $okAll = $false; foreach ($pm in $chk) { Log ('  [검증 실패] ' + $pm) } }
+                $synced += $w.Cl.Path
             } catch {
                 $okAll = $false; Log ('  [오류] ' + $_.Exception.Message)
                 # 이 클라이언트에서 이미 수정한 설정 파일을 백업에서 되돌려, 일부만 바뀐 상태가 남지 않게 함
@@ -5235,6 +5460,7 @@ function Invoke-SyncStep1 {
         }
         Log ('백업 위치: 각 게임 폴더의 backup_sync_{0}  (settings = 수정 전 설정값, predownload = 사전 다운로드)' -f $stamp)
         Log '[업데이트 후 동기화] 끝'
+        Invoke-SyncCheck $synced
         if ($okAll) { Log '다음: 각 링크 런처에서 [게임 복구] → 게임 실행을 한 클라이언트씩 확인한 뒤, 동기화 창의 [사전 다운로드 삭제]를 누르세요.' }
         else { Show-Warn '일부 항목은 처리하지 못했습니다. 로그를 확인하세요. (수정한 파일의 원본은 각 게임 폴더의 backup_sync_* 에 있습니다)' '알림' }
     } catch { Log ('오류: ' + $_.Exception.Message) }
@@ -5247,13 +5473,13 @@ function Invoke-SyncStep2 {
     if (-not $script:sd.Launched) {
         $exes = @(); $miss = @(); $names = @()
         # 이번 동기화로 backup_sync_* 보관분이 생긴 클라이언트만 대상 (이미 동기화돼 있던 클라이언트는 제외)
-        foreach ($w in @($script:sd.Data.Work | Where-Object { $_.Hold.Dirs.Count -gt 0 })) {
+        foreach ($w in @($script:sd.Data.Work | Where-Object { $_.Lag.Count -eq 0 -and $_.Hold.Dirs.Count -gt 0 })) {
             $le = Join-Path $w.Ds.Root 'launcher.exe'
             if (Test-Path -LiteralPath $le -PathType Leaf) { $exes += $le; $names += ('- ' + $w.Cl.Name) } else { $miss += ('- ' + $w.Cl.Name + ': ' + $le) }
         }
         if ($miss.Count -gt 0) { Show-Warn ("런처(launcher.exe)를 찾을 수 없는 링크 클라이언트가 있습니다:`r`n" + ($miss -join "`r`n")); return }
         if ($exes.Count -eq 0) { Show-Warn '실행할 링크 런처가 없습니다.'; return }
-        $qa = [Windows.Forms.MessageBox]::Show(("방금 동기화한 링크 런처를 모두 실행합니다.`r`n{0}`r`n`r`n실행 후 클라이언트마다 [게임 복구]까지 진행해 무결성 검사를 마치고, 게임 실행을 확인하세요.`r`n`r`n실행할까요?" -f ($names -join "`r`n")), '런처 실행', 'YesNo', 'Question', 'Button2')
+        $qa = [WWCLMsg]::Show(("방금 동기화한 링크 런처를 모두 실행합니다.`r`n{0}`r`n`r`n실행 후 클라이언트마다 [게임 복구]까지 진행해 무결성 검사를 마치고, 게임 실행을 확인하세요.`r`n`r`n실행할까요?" -f ($names -join "`r`n")), '런처 실행', 'YesNo', 'Question', 'Button2')
         if ($qa -ne 'Yes') { return }
         foreach ($le in $exes) {
             try { Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $le + '"') -ErrorAction Stop; Log ('[런처 실행] ' + $le) }
@@ -5264,7 +5490,7 @@ function Invoke-SyncStep2 {
         return
     }
     $msg = "각 링크 런처에서 [게임 복구]를 마치고`r`n게임 실행이 정상인 것을 확인하셨나요?`r`n`r`n확인하면 [사전 다운로드 삭제]가 활성화됩니다."
-    $ans = [Windows.Forms.MessageBox]::Show($msg, '직접 진행 확인', 'YesNo', 'Question', 'Button2')
+    $ans = [WWCLMsg]::Show($msg, '직접 진행 확인', 'YesNo', 'Question', 'Button2')
     if ($ans -ne 'Yes') { return }
     $script:sd.Ok2 = $true
     Update-SyncDialog
@@ -5276,7 +5502,7 @@ function Invoke-SyncStep3 {
     $run = Get-RunningConflicts $d.Dirs
     if ($run.Count -gt 0) { Show-Warn ($SyncMsgRunning + "`r`n`r`n" + ($run -join ', ')); return }
     $cands = @()
-    foreach ($w in $d.Work) {
+    foreach ($w in @($d.Work | Where-Object { $_.Lag.Count -eq 0 })) {
         foreach ($hp in $w.Hold.Dirs) {
             if ($hp.StartsWith($w.Ds.Game + '\', [StringComparison]::OrdinalIgnoreCase)) {
                 $cands += [pscustomobject]@{ Name = $w.Cl.Name; Path = $hp; Bytes = (Get-FreshBytes $hp) }
@@ -5286,7 +5512,7 @@ function Invoke-SyncStep3 {
     if ($cands.Count -eq 0) { Show-Warn '삭제할 백업이 없습니다.' '알림'; return }
     $txt = ($cands | ForEach-Object { '{0}  ({1})' -f $_.Path, (Format-Size $_.Bytes) }) -join "`r`n"
     $msg = "동기화 진행 처음 단계에서 백업한 설정값과 사전 다운로드 파일을 영구 삭제합니다.`r`n모든 링크 클라이언트에서 [게임 복구]를 마쳤고 게임 실행이 정상적으로 되는 것을 확인 후 진행하세요.`r`n`r`n$txt"
-    $ans = [Windows.Forms.MessageBox]::Show($msg, '사전 다운로드 삭제', 'YesNo', 'Warning', 'Button2')
+    $ans = [WWCLMsg]::Show($msg, '사전 다운로드 삭제', 'YesNo', 'Warning', 'Button2')
     if ($ans -ne 'Yes') { return }
     $form.UseWaitCursor = $true
     try {
@@ -5299,7 +5525,7 @@ function Invoke-SyncStep3 {
         Log $SyncGuide
     } catch { Log ('오류: ' + $_.Exception.Message) }
     finally { $form.UseWaitCursor = $false; Update-SyncDialog }
-    [void][Windows.Forms.MessageBox]::Show(("정리를 마쳤습니다.`r`n`r`n" + $SyncGuide), '업데이트 후 동기화', 'OK', 'Information')
+    [void][WWCLMsg]::Show(("정리를 마쳤습니다.`r`n`r`n" + $SyncGuide), '업데이트 후 동기화', 'OK', 'Information')
 }
 
 function Show-SyncDialog($srcCl) {
@@ -5310,7 +5536,10 @@ function Show-SyncDialog($srcCl) {
     $cardH = 46 + 46 * [Math]::Max(1, $rows) + 8
     $y0 = 14; $nbH = 68
     $yCard = $y0 + 2 * ($nbH + 10)
-    $yBar = $yCard + $cardH + 12; $barH = 60
+    $lagged = @($data.Work | Where-Object { $_.Lag.Count -gt 0 })
+    $yLag = $yCard + $cardH + 10
+    $lagH = 0; if ($lagged.Count -gt 0) { $lagH = $nbH + 10 }
+    $yBar = $yCard + $cardH + 12 + $lagH; $barH = 60
     $yStep = $yBar + $barH + 12
     $dh = $yStep + 52 + 32
     $dg = New-DialogForm '업데이트 후 동기화' $dw $dh
@@ -5321,6 +5550,15 @@ function Show-SyncDialog($srcCl) {
     $n1.SetBounds((S 16), (S $y0), (S ($dw - 32)), (S $nbH))
     $n2 = New-NoteBox $dg @('링크 런처/클라이언트를 먼저 업데이트 시 원본이 손상될 수 있습니다.', '올바른 작동을 위해 링크의 사전 다운로드는 우선 비활성화 후 게임 실행 확인 후 삭제합니다.') '⚠' $cDanger (New-Object Drawing.Color) $null
     $n2.SetBounds((S 16), (S ($y0 + $nbH + 10)), (S ($dw - 32)), (S $nbH))
+
+    if ($lagged.Count -gt 0) {
+        $lagVer = [ordered]@{}
+        foreach ($w in $lagged) { foreach ($l in $w.Lag) { $lagVer[$l.Key] = $l.Version } }
+        $what = (@($lagVer.Keys) | ForEach-Object { '{0}({1})' -f $_, $lagVer[$_] }) -join ', '
+        $who = (@($lagged | ForEach-Object { $_.Cl.Name })) -join ', '
+        $n3 = New-NoteBox $dg @(("원본의 {0} 미업데이트  ·  동기화 제외: {1}" -f $what, $who), ("원본 런처에서 {0} 업데이트 후 다시 진행하세요. 안 쓰는 품질이면 링크 해제 후 다른 품질을 연결해도 됩니다." -f (@($lagVer.Keys) -join ', '))) '⚠' $cDanger (New-Object Drawing.Color) $null
+        $n3.SetBounds((S 16), (S $yLag), (S ($dw - 32)), (S $nbH))
+    }
 
     $pn = New-Object Windows.Forms.Panel
     $pn.BackColor = $cBg; Set-DoubleBuffered $pn
@@ -5346,6 +5584,7 @@ function Show-SyncDialog($srcCl) {
             if ($need) { $vt = $vt + '  →  ' + $d.SrcVer.Content }
             Draw-Txt $g $vt $fontBold (Rc (S 196) $y (S 170) (S 46)) $cText
             $x = S 372
+            if ($w.Lag.Count -gt 0) { $cw = Draw-Chip $g $x $cy ('원본 ' + ((@($w.Lag | ForEach-Object { $_.Key })) -join '·') + ' 미업데이트') 'y'; [void](Draw-Chip $g ($x + $cw + (S 8)) $cy '동기화 제외' 'y'); $y += S 46; continue }
             if ($w.Problems.Count -gt 0) { $cw = Draw-Chip $g $x $cy '확인 필요' 'r' }
             elseif ($need) { $cw = Draw-Chip $g $x $cy '동기화 필요' 'r' } else { $cw = Draw-Chip $g $x $cy '동기화 완료' 'g' }
             $x += $cw + (S 8)
@@ -5579,12 +5818,1433 @@ function Update-GuideAuto {
     if ((Test-UpdateNeeded) -and -not $script:gwSeenUpd) { $script:gwSeenUpd = $true; Show-GuideWindow $true 'update' }
 }
 
+# ================================================================ 점검: 링크 점검 ([링크 관리]의 창) / 클라이언트 점검 (탭)
+#  링크 점검: 링크 상태와 링크 클라이언트의 런처 설정 파일을 원본 기준으로 점검하고, 고른 항목만 고친다. 기준값은 저장하지 않고 점검할 때마다 원본에서 읽는다.
+#  등급: must(해결 필수, 고칠 수 있으면 기본 선택) / rec(권장, 기본 해제) / info(확인, 기본 해제. 조치할 필요는 없지만 원하면 수정 가능). Fix = 이 화면에서 고칠 수 있는가
+#  최상위 version 은 런처가 옛 설정 형식을 변환할 때만 읽고 새 설정에서는 비어 있는 것이 기본이므로 점검하지 않는다.
+#  앱 ID 는 대상 런처의 KRApp.conf → 기존 설정 값 → 등록된 종류 순으로 정한다. LocalGameResources.json 은 고치지 않는다.
+
+$RepVerRx = '^\d+\.\d+(\.\d+)?$'
+$RepTopRx = '^(\s*\{[^{}]*?"version"\s*:\s*")([^"]*)(")'      # bundles 앞에 있는 최상위 version
+
+# 결과에 함께 보여 줄 파일 위치 (Wuthering Waves Game 폴더 기준)
+$RepFiles = @{
+    broken = 'Client\Content, Client\Saved'; lag = '원본의 launcherDownloadConfig.json'; nosrc = '원본의 launcherDownloadConfig.json'
+    cfg = 'launcherDownloadConfig.json'; appid = 'launcherDownloadConfig.json의 appId'
+    miss = 'launcherDownloadConfig.json, launcherDownloadConfig 폴더'; ver = 'launcherDownloadConfig.json, launcherDownloadConfig 폴더'; higher = 'launcherDownloadConfig.json, launcherDownloadConfig 폴더'
+    patch = 'launcherDownloadConfig.json의 bundles'; pre = 'launcherDownload\launcherDownloadConfig.json'; old = 'launcherDownload\launcherDownloadConfig.json'
+}
+
+# 설정 파일 읽기. State: none(없음) / bad(손상) / ok
+function Read-RepairJson([string]$f) {
+    $r = @{ State = 'none'; Text = ''; Bom = $false; J = $null }
+    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { return $r }
+    $r.State = 'bad'
+    try {
+        $t = Read-JsonText $f; $r.Text = $t.Text; $r.Bom = $t.Bom
+        $j = $t.Text | ConvertFrom-Json
+        if ($j -is [Management.Automation.PSCustomObject]) { $r.J = $j; $r.State = 'ok' }
+    } catch { }
+    return $r
+}
+# 앞 두 자리 비교: -1(a 가 낮음) / 0 / 1. 읽을 수 없으면 $null
+function Compare-RepairMinor([string]$a, [string]$b) {
+    if ($a -notmatch $RepVerRx -or $b -notmatch $RepVerRx) { return $null }
+    $x = [version]$a; $y = [version]$b
+    return (New-Object Version($x.Major, $x.Minor)).CompareTo((New-Object Version($y.Major, $y.Minor)))
+}
+function Get-RepairKindText([string]$id) {
+    foreach ($k in $script:KRKinds) { if ($k.Id -eq $id) { return ('{0}({1})' -f $k.Name, $id) } }
+    if ($id) { return $id }
+    return '없음'
+}
+# 원본 기준 링크 현황: Any(원본에 연결된 것이 있음) / Quality(원본에 연결된 품질) / Broken(대상이 없는 링크)
+function Get-RepairLinks([string]$srcGame, [string]$dstGame) {
+    $r = @{ Any = $false; Quality = @(); Broken = @() }
+    foreach ($it in $Items) {
+        $li = Get-LinkInfo (Join-Path $dstGame $it.Sub)
+        if ($li.Kind -ne 'link') { continue }
+        if (-not $li.TargetExists) { $r.Broken += $it.Key; continue }
+        if ((Get-NormPath $li.Target) -ine (Get-NormPath (Join-Path $srcGame $it.Sub))) { continue }
+        $r.Any = $true
+        if (-not $it.Fixed) { $r.Quality += $it.Key }
+    }
+    return $r
+}
+
+# 링크 클라이언트 한 곳 점검 (읽기만 함). 반환: @{ Linked; Items = @(@{Code;Grade;Title;Detail;Fix;Sel}); 이하 수정에 쓰는 값 }
+function Get-RepairCheck([string]$srcGame, [string]$root, [string]$dstGame, [string]$kind, $sv, $srcVer) {
+    $lk = Get-RepairLinks $srcGame $dstGame
+    $c = @{ Linked = [bool]($lk.Any -or $lk.Broken.Count -gt 0); Items = @(); Quality = @($lk.Quality); Bundles = @{}; Packs = [ordered]@{}; Root = $null; AppId = ''; Top = ''; Fill = '' }
+    if (-not $c.Linked) { return $c }
+    $add = { param($code, $grade, $title, $detail, $fix, $sel) $c.Items += @{ Code = $code; Grade = $grade; Title = $title; Detail = $detail; File = $RepFiles[$code]; Fix = [bool]$fix; Sel = [bool]($fix -and $sel) } }
+
+    if ($lk.Broken.Count -gt 0) { & $add 'broken' 'must' ('링크 깨짐: ' + ($lk.Broken -join ', ')) '연결된 폴더를 찾을 수 없습니다. [링크 관리]에서 다시 연결하거나 [깨진 링크 정리]를 진행하세요.' $false $false }
+
+    # 원본 쪽 준비 상태: 연결한 품질이 원본에서 업데이트되지 않았으면 원본 값을 기준으로 쓸 수 없다
+    $ready = $true
+    $lag = @(Get-SourceLag $srcGame $dstGame $sv $srcVer)
+    if ($lag.Count -gt 0) {
+        $ready = $false
+        & $add 'lag' 'must' ('원본 미업데이트: ' + (($lag | ForEach-Object { '{0} {1}' -f $_.Key, $_.Version }) -join ', ')) ('원본 최신 버전은 {0}입니다. 원본 런처에서 이 품질을 먼저 업데이트한 뒤 다시 점검하세요.' -f $srcVer.Content) $false $false
+    }
+    $noSrc = @()
+    foreach ($q in $c.Quality) {
+        $sb = Get-SrcBundle $srcGame $q
+        if (-not $sb) { $noSrc += $q; continue }
+        $c.Bundles[$q] = $sb
+        foreach ($pk in $sb.Packs) { if (-not $c.Packs.Contains($pk)) { $pv = $sb.Version; if ($sv.Packs.ContainsKey($pk)) { $pv = $sv.Packs[$pk] }; $c.Packs[$pk] = $pv } }
+    }
+    if ($noSrc.Count -gt 0) {
+        $ready = $false
+        & $add 'nosrc' 'must' ('원본 설정에 정보 없음: ' + ($noSrc -join ', ')) '원본 런처에서 이 품질의 설치 상태를 확인하고 [게임 복구]를 진행한 뒤 다시 점검하세요.' $false $false
+    }
+
+    $rt = Read-RepairJson (Join-Path $dstGame 'launcherDownloadConfig.json')
+    $c.Root = $rt
+    $oldId = ''; $m = [regex]::Match($rt.Text, '"appId"\s*:\s*"(\d+)"'); if ($m.Success) { $oldId = $m.Groups[1].Value }
+    $conf = [string](Get-KRAppConfId $root)
+    $regId = ''; foreach ($k in $script:KRKinds) { if ($k.Name -eq $kind) { $regId = $k.Id } }
+    foreach ($x in $conf, $oldId, $regId) { if ($x) { $c.AppId = $x; break } }
+    $srcTop = ''; $st = Read-RepairJson (Join-Path $srcGame 'launcherDownloadConfig.json'); if ($st.J) { $srcTop = [string]$st.J.version }
+    if ($srcTop -notmatch $RepVerRx) { $srcTop = '' }
+    $tm = [regex]::Match($rt.Text, $RepTopRx)
+    $c.Top = $srcTop; if ($tm.Success -and $tm.Groups[2].Value -match $RepVerRx) { $c.Top = $tm.Groups[2].Value }
+
+    # 설정 파일 자체
+    $rootOk = [bool]($rt.State -eq 'ok' -and $rt.J.bundles -is [Management.Automation.PSCustomObject])
+    $miss = @(); $ver = @(); $higher = @(); $patch = @()
+    if (-not $rootOk) {
+        $t = '설정 파일 손상'; if ($rt.State -eq 'none') { $t = '설정 파일 없음' } elseif ($rt.State -eq 'ok') { $t = '설정 파일에 품질 정보 없음' }
+        $fix = [bool]($ready -and $c.Bundles.Count -gt 0 -and $c.AppId)
+        $d = 'launcherDownloadConfig.json을 원본 기준으로 다시 만듭니다. 앱 ID {0}, 품질 {1}' -f (Get-RepairKindText $c.AppId), ($c.Quality -join ', ')
+        if ($c.Quality.Count -eq 0) { $d = 'launcherDownloadConfig.json을 만들려면 연결된 품질(UHD/HD/SD)이 필요합니다. [링크 관리]에서 먼저 연결하세요.' }
+        elseif (-not $c.AppId) { $d = '클라이언트 종류를 알 수 없습니다. [링크 관리]의 [✎ 수정]에서 종류를 정한 뒤 다시 점검하세요.' }
+        elseif (-not $ready) { $d = '원본을 먼저 정리한 뒤 다시 만들 수 있습니다.' }
+        & $add 'cfg' 'must' $t $d $fix $true
+    } else {
+        foreach ($q in @($c.Quality | Where-Object { $c.Bundles.ContainsKey($_) })) {
+            $b = $rt.J.bundles.PSObject.Properties[$q]
+            if (-not $b) { $miss += $q; continue }
+            $v = [string]$b.Value.version; $sb = $c.Bundles[$q]; $cmp = Compare-RepairMinor $v $sb.Version
+            if ($cmp -eq 1) { $higher += ('{0} {1}' -f $q, $v) }
+            elseif ($null -eq $cmp -or $cmp -ne 0) { if (-not $v) { $v = '없음' }; $ver += ('{0} {1} → {2}' -f $q, $v, $sb.Version) }
+            elseif ($v -ne $sb.Version) { $patch += ('{0} {1} (원본 {2})' -f $q, $v, $sb.Version) }
+        }
+    }
+    foreach ($pk in @($c.Packs.Keys)) {
+        $p = Read-RepairJson (Join-Path $dstGame ('launcherDownloadConfig\' + $pk + '.json'))
+        if ($p.State -ne 'ok') { $miss += ($pk + '.json'); continue }
+        $v = [string]$p.J.version; $cmp = Compare-RepairMinor $v $c.Packs[$pk]
+        if ($cmp -eq 1) { $higher += ('{0}.json {1}' -f $pk, $v) }
+        elseif ($null -eq $cmp -or $cmp -ne 0) { if (-not $v) { $v = '없음' }; $ver += ('{0}.json {1} → {2}' -f $pk, $v, $c.Packs[$pk]) }
+        elseif ($v -ne $c.Packs[$pk]) { $patch += ('{0}.json {1} (원본 {2})' -f $pk, $v, $c.Packs[$pk]) }
+    }
+    if ($miss.Count -gt 0) {
+        $d = '연결된 품질의 정보가 설정에 없거나 손상되었습니다. 원본 기준으로 추가합니다.'; if (-not $ready) { $d = '원본을 먼저 정리한 뒤 추가할 수 있습니다.' }
+        & $add 'miss' 'must' ('품질 정보 없음: ' + ($miss -join ', ')) $d $ready $true
+    }
+    if ($higher.Count -gt 0 -and $lag.Count -eq 0) { & $add 'higher' 'must' ('원본보다 높은 버전: ' + ($higher -join ', ')) '원본 런처를 먼저 업데이트한 뒤 다시 점검하세요.' $false $false }
+    $pre = Get-PreDownloadInfo $dstGame
+    if ($ver.Count -gt 0) {
+        $fix = [bool]($ready -and $higher.Count -eq 0 -and $pre.Dirs.Count -eq 0)
+        $d = $ver -join ', '
+        if ($pre.Dirs.Count -gt 0) { $d += '. 사전 다운로드 파일이 있어 [링크 관리]의 [업데이트 후 동기화]로 진행해야 합니다.' }
+        elseif (-not $fix) { $d += '. 원본을 먼저 정리한 뒤 맞출 수 있습니다.' }
+        & $add 'ver' 'must' '원본과 버전 다름' $d $fix $true
+    }
+
+    if ($rootOk) {
+        if (-not $oldId) {
+            $d = '수정 시 {0} 값으로 채웁니다.' -f (Get-RepairKindText $c.AppId); if (-not $c.AppId) { $d = '클라이언트 종류를 알 수 없습니다. [링크 관리]의 [✎ 수정]에서 종류를 정한 뒤 다시 점검하세요.' }
+            & $add 'appid' 'rec' '클라이언트의 앱 ID 없음' $d ([bool]$c.AppId) $false
+        } elseif ($conf -and $conf -ne $oldId) {
+            & $add 'appid' 'rec' '클라이언트의 앱 ID가 런처 설정과 다름' ('클라이언트 {0}, 런처 설정 {1}. 수정 시 런처 값에 맞춥니다.' -f (Get-RepairKindText $oldId), (Get-RepairKindText $conf)) $true $false
+        }
+    }
+    $dl = Read-RepairJson (Join-Path $dstGame 'launcherDownload\launcherDownloadConfig.json')
+    if ([regex]::IsMatch($dl.Text, '"(?:isPreDownload|isPreDownloadComplete)"\s*:\s*true')) {
+        if ($pre.Dirs.Count -gt 0) { & $add 'pre' 'rec' '사전 다운로드 있음' '링크 런처의 사전 다운로드는 원본을 손상시킬 수 있습니다. [링크 관리]의 [업데이트 후 동기화]로 정리하세요.' $false $false }
+        else { & $add 'pre' 'rec' '사전 다운로드 표시가 남아 있음' '사전 다운로드 파일은 없는데 표시만 켜져 있습니다. 표시를 끕니다.' ($dl.State -eq 'ok') $false }
+    }
+
+    if ($patch.Count -gt 0) { & $add 'patch' 'info' '끝자리 버전만 다름' (($patch -join ', ') + '. 게임을 실행하면 스스로 맞추므로 수정할 필요는 없습니다. 수정 시 원본 값에 맞춥니다.') ($ready -and $higher.Count -eq 0 -and $pre.Dirs.Count -eq 0) $false }
+    # 사전 다운로드 파일이 있으면 동기화로 정리해야 하므로 기록은 다루지 않는다
+    if ($dl.J -and $pre.Dirs.Count -eq 0 -and (Compare-RepairMinor ([string]$dl.J.version) $srcVer.Content) -eq -1) { & $add 'old' 'info' '이전 버전의 다운로드 기록이 남아 있음' '런처가 남긴 이전 버전의 다운로드 기록입니다. 삭제할 필요는 없습니다.' $true $false }
+    return $c
+}
+
+# 고른 항목($codes)의 수정 내용 계산 (쓰지 않음). 반환: @{ Rel; Text; Bom; Changes } 배열
+function Get-RepairEdits($c, [string]$dstGame, [string[]]$codes) {
+    $out = @()
+    $rel = 'launcherDownloadConfig.json'; $txt = $c.Root.Text; $bom = $c.Root.Bom; $ch = @()
+    $qs = @('UHD', 'HD', 'SD' | Where-Object { $c.Bundles.ContainsKey($_) })
+    $setAt = { param($t, $g, $v) $t.Substring(0, $g.Index) + $v + $t.Substring($g.Index + $g.Length) }
+    if ($codes -contains 'cfg') {
+        $txt = '{{"appId":"{0}","version":"{1}","state":"","bundles":{{{2}}}}}' -f $c.AppId, $c.Top, (($qs | ForEach-Object { $c.Bundles[$_].Json }) -join ',')
+        $bom = $false; $ch += ('새로 만듦 (앱 ID {0}, 품질 {1})' -f (Get-RepairKindText $c.AppId), ($qs -join ', '))
+    } elseif ($c.Root.State -eq 'ok') {
+        foreach ($q in $qs) {
+            $b = $null; if ($c.Root.J.bundles) { $b = $c.Root.J.bundles.PSObject.Properties[$q] }
+            $sb = $c.Bundles[$q]
+            if (-not $b) {
+                if ($codes -notcontains 'miss') { continue }
+                $n = Add-BundleToText $txt $sb.Json; if (-not $n) { throw ($q + ' 정보를 추가할 위치를 찾지 못했습니다.') }
+                $txt = $n; $ch += ('bundles.{0} 추가 ({1})' -f $q, $sb.Version)
+            } else {
+                $old = [string]$b.Value.version
+                if ($old -eq $sb.Version) { continue }
+                $need = 'ver'; if ((Compare-RepairMinor $old $sb.Version) -eq 0) { $need = 'patch' }
+                if ($codes -notcontains $need) { continue }
+                $m = [regex]::Match($txt, ('("' + $q + '"\s*:\s*\{[^{}]*?"version"\s*:\s*")([^"]*)(")'))
+                if ($m.Success) { $txt = & $setAt $txt $m.Groups[2] $sb.Version }
+                else {
+                    $n = Remove-BundleFromText $txt $q; if ($n) { $n = Add-BundleToText $n $sb.Json }
+                    if (-not $n) { throw ($q + ' 버전을 고칠 위치를 찾지 못했습니다.') }
+                    $txt = $n
+                }
+                $ch += ('bundles.{0}.version  {1} → {2}' -f $q, $old, $sb.Version)
+            }
+        }
+        if ($codes -contains 'appid') {
+            $m = [regex]::Match($txt, '("appId"\s*:\s*")([^"]*)(")')
+            if ($m.Success) { $old = $m.Groups[2].Value; $txt = & $setAt $txt $m.Groups[2] $c.AppId }
+            else {
+                if ($c.Root.J.PSObject.Properties['appId']) { throw 'appId 값의 형식을 알 수 없습니다.' }
+                $old = ''; $i = $txt.IndexOf('{') + 1; $sep = ','; if (@($c.Root.J.PSObject.Properties).Count -eq 0) { $sep = '' }
+                $txt = $txt.Substring(0, $i) + '"appId":"' + $c.AppId + '"' + $sep + $txt.Substring($i)
+            }
+            $ch += ('appId  {0} → {1}' -f (Get-RepairKindText $old), (Get-RepairKindText $c.AppId))
+        }
+    }
+    # 팩 파일을 먼저, 기본 설정 파일을 나중에 쓴다
+    foreach ($pk in @($c.Packs.Keys)) {
+        $pr = 'launcherDownloadConfig\' + $pk + '.json'; $p = Read-RepairJson (Join-Path $dstGame $pr); $v = $c.Packs[$pk]
+        if ($p.State -ne 'ok') {
+            if ($codes -contains 'miss') { $out += @{ Rel = $pr; Text = ('{{"packName":"{0}","version":"{1}"}}' -f $pk, $v); Bom = $false; Changes = @('새로 만듦 (' + $v + ')') } }
+        } elseif ([string]$p.J.version -ne $v) {
+            $need = 'ver'; if ((Compare-RepairMinor ([string]$p.J.version) $v) -eq 0) { $need = 'patch' }
+            if ($codes -notcontains $need) { continue }
+            $m = [regex]::Match($p.Text, '("version"\s*:\s*")([^"]*)(")')
+            $n = '{{"packName":"{0}","version":"{1}"}}' -f $pk, $v; if ($m.Success) { $n = & $setAt $p.Text $m.Groups[2] $v }
+            $out += @{ Rel = $pr; Text = $n; Bom = $p.Bom; Changes = @('version  {0} → {1}' -f $p.J.version, $v) }
+        }
+    }
+    if ($ch.Count -gt 0) { $out += @{ Rel = $rel; Text = $txt; Bom = $bom; Changes = $ch } }
+    if ($codes -contains 'extra') { foreach ($x in $c.Extra) { $out += @{ Rel = $x; Delete = $true; Text = $null; Bom = $false; Changes = @('다른 런처의 전용 파일 삭제 (백업 보관)') } } }
+    if ($codes -contains 'old') { $out += @{ Rel = 'launcherDownload\launcherDownloadConfig.json'; Delete = $true; Text = $null; Bom = $false; Changes = @('이전 다운로드 기록 삭제 (백업 보관)') } }
+    elseif ($codes -contains 'pre') {
+        $pr = 'launcherDownload\launcherDownloadConfig.json'; $p = Read-RepairJson (Join-Path $dstGame $pr)
+        if ($p.State -eq 'ok') { $out += @{ Rel = $pr; Text = [regex]::Replace($p.Text, '("(?:isPreDownload|isPreDownloadComplete)"\s*:\s*)true', '${1}false'); Bom = $p.Bom; Changes = @('사전 다운로드 표시  true → false') } }
+    }
+    return $out
+}
+
+# 수정 적용: 수정 전 파일을 backup_repair_<link 또는 client>_<시각>\settings 에 백업하고 쓴다. 중간에 실패하면 모두 되돌리고 예외. 반환: 되돌리기용 기록
+function Invoke-RepairEdits([string]$dstGame, $edits, [string]$stamp) {
+    $bkRoot = Join-Path $dstGame ('backup_repair_' + $stamp + '\settings')
+    $done = @()
+    try {
+        foreach ($e in $edits) {
+            $f = Join-Path $dstGame $e.Rel; $bk = ''
+            if (Test-Path -LiteralPath $f -PathType Leaf) {
+                $bk = Join-Path $bkRoot $e.Rel
+                New-Item -ItemType Directory -Force -Path (Split-Path $bk -Parent) -ErrorAction Stop | Out-Null
+                Copy-Item -LiteralPath $f -Destination $bk -Force -ErrorAction Stop
+            } else { New-Item -ItemType Directory -Force -Path (Split-Path $f -Parent) -ErrorAction Stop | Out-Null }
+            $done += @{ File = $f; Bak = $bk; New = $e.Text; Deleted = [bool]$e.Delete }
+            $w = '수정'; if (-not $bk) { $w = '생성' }
+            if ($e.Delete) { [IO.File]::Delete($f); $w = '삭제' } else { Write-JsonText $f $e.Text $e.Bom }
+            Log ('  [{0}] {1}' -f $w, $e.Rel)
+            foreach ($x in $e.Changes) { Log ('      ' + $x) }
+        }
+    } catch {
+        $msg = $_.Exception.Message
+        [void](Undo-RepairFiles $done $true)
+        throw $msg
+    }
+    return $done
+}
+# 기록을 되돌림. 그 사이 내용이 바뀐 파일은 건너뜀($force 면 확인하지 않음). 반환: 되돌리지 못한 파일 수
+function Undo-RepairFiles($recs, [bool]$force = $false) {
+    $bad = 0
+    $list = @($recs); [array]::Reverse($list)
+    foreach ($r in $list) {
+        try {
+            $exists = Test-Path -LiteralPath $r.File -PathType Leaf
+            $same = $false
+            if ($r.Deleted) { $same = -not $exists } elseif ($exists) { $same = ((Read-JsonText $r.File).Text -ceq $r.New) }
+            if (-not $force -and -not $same) { $bad++; Log ('  [건너뜀] 그 사이 바뀐 파일: ' + $r.File); continue }
+            if ($r.Bak) { Copy-Item -LiteralPath $r.Bak -Destination $r.File -Force -ErrorAction Stop; Log ('  [복원] ' + $r.File) }
+            elseif ($exists) { [IO.File]::Delete($r.File); Log ('  [삭제] 수정할 때 만든 파일: ' + $r.File) }
+        } catch { $bad++; Log ('  [복원 실패] ' + $r.File + ': ' + $_.Exception.Message) }
+    }
+    return $bad
+}
+
+# ---------------------------------------------------------------- 클라이언트 점검 (링크 여부와 관계없이 앱 ID 와 게임 파일 확인. 파일은 읽기만 함)
+#  1) 런처의 앱 ID(KRApp.conf)와 게임 파일의 종류가 맞는지 먼저 본다. 게임 폴더를 덮어쓰면 설정과 목록도 함께 바뀌므로 게임 폴더 밖의 값을 기준으로 한다.
+#  2) 맞을 때만 런처가 서버에서 받은 목록(launcherDownload\<팩>\<버전>\OriginResource.json)과 크기·MD5 를 비교한다.
+#     이 목록은 [게임 복구]를 시작하면 생기고, 끝나면 지워지며, [게임 시작]을 누르면 다시 생긴다. 현재 버전의 목록이 없으면 정상으로 보지 않고 확인 불가로 표시한다.
+#     목록이 없으면 물어본 뒤 런처와 같은 주소에서 목록만 받는다. 버전과 MD5 가 맞을 때만 쓰며, 메모리에만 두고 다음 점검을 시작할 때 비운다.
+#  LocalGameResources.json 은 런처가 직접 받은 파일만 적으므로 기준으로 쓰지 않는다. Client\Saved 는 게임이 스스로 바꾸므로 제외한다.
+#  Paks/UHD/HD/SD 항목은 런처끼리 같아 다른 클라이언트의 같은 버전 목록으로 대신할 수 있다. 나머지 항목은 런처마다 달라 대신할 수 없다.
+
+$CliShared = @('Paks', 'UHD', 'HD', 'SD')
+# 런처 전용 파일 (Client\Binaries\Win64 기준). 스팀에는 EOSSDK 도 있으므로 순서대로 판정한다. 공식은 전용 파일이 없다
+$CliMarks = @(
+    @{ Id = '50019'; Files = @('steam_api64.dll', 'steam_appid.txt') },
+    @{ Id = '50009'; Files = @('play_pc_sdk.dll') },
+    @{ Id = '50003'; Files = @('EOSSDK-Win64-Shipping.dll') }
+)
+$CliSdk = 'client/binaries/win64/thirdparty/krpcsdk_global/'
+
+# 파일 비교기. 화면이 멈추지 않도록 별도 스레드에서 읽는다 (처음 쓸 때 한 번만 준비)
+function Initialize-ClientVerify {
+    if ('WWCLVerify' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Security.Cryptography;
+using System.Threading;
+
+public class WWCLVerify
+{
+    // Result: 0 확인 안 함 / 1 일치 / 2 없음 / 3 크기 다름 / 4 내용 다름 / 5 읽지 못함
+    public string[] Paths; public long[] Sizes; public string[] Md5; public bool[] Hash; public int[] Result;
+    public volatile bool Cancel;
+    long done; int next = -1; int alive;
+    public long Done { get { return Interlocked.Read(ref done); } }
+    public bool Finished { get { return Thread.VolatileRead(ref alive) == 0; } }
+
+    public WWCLVerify(string[] p, long[] s, string[] m, bool[] h) { Paths = p; Sizes = s; Md5 = m; Hash = h; Result = new int[p.Length]; }
+
+    public void Start(int threads)
+    {
+        alive = threads;
+        for (int i = 0; i < threads; i++) { Thread t = new Thread(Run); t.IsBackground = true; t.Priority = ThreadPriority.BelowNormal; t.Start(); }
+    }
+    void Run()
+    {
+        try
+        {
+            byte[] buf = new byte[1 << 20];
+            while (!Cancel)
+            {
+                int i = Interlocked.Increment(ref next);
+                if (i >= Paths.Length) break;
+                Result[i] = One(i, buf);
+            }
+        }
+        finally { Interlocked.Decrement(ref alive); }
+    }
+    int One(int i, byte[] buf)
+    {
+        try
+        {
+            FileInfo fi = new FileInfo(Paths[i]);
+            if (!fi.Exists) return 2;
+            if (fi.Length != Sizes[i]) return 3;
+            if (!Hash[i]) return 1;
+            using (MD5 md = MD5.Create())
+            using (FileStream fs = new FileStream(Paths[i], FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.SequentialScan))
+            {
+                int n;
+                while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+                {
+                    if (Cancel) return 0;
+                    md.TransformBlock(buf, 0, n, null, 0);
+                    Interlocked.Add(ref done, n);
+                }
+                md.TransformFinalBlock(buf, 0, 0);
+                string h = BitConverter.ToString(md.Hash).Replace("-", "");
+                return string.Equals(h, Md5[i], StringComparison.OrdinalIgnoreCase) ? 1 : 4;
+            }
+        }
+        catch { return 5; }
+    }
+}
+'@
+}
+
+# 드라이브가 SSD 면 4, 아니거나 알 수 없으면 1 (HDD 는 동시에 읽으면 오히려 느려짐)
+$script:cliThreads = @{}
+function Get-DriveThreads([string]$letter) {
+    if (-not $script:cliThreads.ContainsKey($letter)) {
+        $n = 1
+        try {
+            $num = (Get-Partition -DriveLetter $letter -ErrorAction Stop).DiskNumber
+            $d = Get-PhysicalDisk -ErrorAction Stop | Where-Object { [string]$_.DeviceId -eq [string]$num } | Select-Object -First 1
+            if ($d -and [string]$d.MediaType -eq 'SSD') { $n = 4 }
+        } catch { }
+        $script:cliThreads[$letter] = $n
+    }
+    return $script:cliThreads[$letter]
+}
+
+# 서버 목록 읽기. 반환: 소문자 경로 → @{ Rel; Size; Md5 }. 없거나 손상되면 $null
+function Read-ServerList([string]$game, [string]$pack, [string]$ver) {
+    return (ConvertTo-ServerList (Read-RepairJson (Join-Path $game ('launcherDownload\{0}\{1}\OriginResource.json' -f $pack, $ver))).J)
+}
+function ConvertTo-ServerList($j) {
+    if (-not $j -or -not $j.resource) { return $null }
+    $r = @{}
+    foreach ($x in $j.resource) {
+        $k = ([string]$x.dest).Replace('\', '/').TrimStart('/')
+        if (-not $k -or $k -match '(^|/)\.\.(/|$)|:' -or [string]$x.md5 -notmatch '^[0-9a-fA-F]{32}$') { return $null }   # 게임 폴더 밖을 가리키거나 형식이 다르면 쓰지 않는다
+        $r[$k.ToLowerInvariant()] = @{ Rel = $k; Size = [long]$x.size; Md5 = [string]$x.md5 }
+    }
+    if ($r.Count -eq 0) { return $null }
+    return $r
+}
+
+# ---- 서버에서 목록 받기 (PC 에 목록이 없고 사용자가 동의했을 때만)
+$script:cliLists = @{}       # 이번 점검에서 받은 목록. 키: 앱 ID|팩|버전 (점검할 때마다 비움)
+$script:cliListNote = @{}    # 받지 못한 이유 (점검할 때마다 비움)
+$CliGuide = '런처에서 [게임 시작]을 누른 뒤 다시 점검하세요. 그래도 없으면 [게임 복구]를 마치고 [게임 시작]을 누르세요.'
+# 주소를 차례로 시도해 받은 내용을 돌려준다. 실패하거나 취소하면 $null. $tick: 기다리는 동안 실행할 블록
+function Get-WebBytes([string[]]$urls, [int]$max, [scriptblock]$tick) {
+    Add-Type -AssemblyName System.Net.Http
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    foreach ($u in $urls) {
+        if ($script:cliCancel) { return $null }
+        if ($u -notmatch '^https://') { continue }
+        $hc = $null
+        try {
+            $h = New-Object Net.Http.HttpClientHandler; $h.AutomaticDecompression = 'GZip, Deflate'
+            $hc = New-Object Net.Http.HttpClient($h); $hc.Timeout = [TimeSpan]::FromSeconds(10); $hc.MaxResponseContentBufferSize = $max
+            $t = $hc.GetByteArrayAsync($u)
+            while (-not $t.IsCompleted) { & $tick; if ($script:cliCancel) { $hc.CancelPendingRequests() }; Start-Sleep -Milliseconds 40 }
+            if ([string]$t.Status -eq 'RanToCompletion') { return , $t.Result }
+        } catch { } finally { if ($hc) { $hc.Dispose() } }
+    }
+    return $null
+}
+# 런처 설정에 적힌 주소에서 명조(G153)의 게임 정보(index.json)를 받는다. 실패하면 $null
+function Get-ServerIndex([string]$root, [scriptblock]$tick) {
+    try {
+        $j = (Read-KRAppConfText $root) | ConvertFrom-Json
+        $g = @($j.games | Where-Object { $_.gameId -eq 'G153' })[0]; if (-not $g) { return $null }
+        $b = Get-WebBytes @([string]$g.configUrl, [string]$g.backUpConfigUrl) 5MB $tick; if (-not $b) { return $null }
+        return ([Text.Encoding]::UTF8.GetString($b).TrimStart([char]0xFEFF) | ConvertFrom-Json)
+    } catch { return $null }
+}
+# 점검에 필요한 목록을 받아 $script:cliLists 에 넣는다
+function Receive-ServerLists($rows, [scriptblock]$tick) {
+    $idx = @{}
+    foreach ($row in $rows) {
+        $id = $row.Check.ConfId
+        foreach ($n in $row.Check.Need) {
+            if ($script:cliCancel) { return }
+            $key = '{0}|{1}|{2}' -f $id, $n.Pack, $n.Ver
+            if ($script:cliLists[$key]) { continue }
+            if (-not $idx.ContainsKey($id)) { $idx[$id] = Get-ServerIndex $row.Ds.Root $tick }
+            $why = '서버에서 목록을 받지 못했습니다. 인터넷 연결을 확인한 뒤 다시 점검하거나, ' + $CliGuide; $list = $null
+            $p = $null; if ($idx[$id]) { $p = $idx[$id].resourcePacks.($n.Pack) }
+            if ($p -and [string]$p.version -ne $n.Ver) {
+                $why = '설치된 버전({0})이 서버의 현재 버전({1})과 달라 서버 목록을 쓸 수 없습니다. 런처에서 업데이트를 확인한 뒤 다시 점검하세요.' -f $n.Ver, $p.version
+            } elseif ($p -and [string]$p.indexFile -match '^[A-Za-z0-9._/-]+$') {
+                $urls = @($idx[$id].cdnList | ForEach-Object { ([string]$_.url).TrimEnd('/') + '/' + ([string]$p.indexFile).TrimStart('/') })
+                $b = Get-WebBytes $urls 30MB $tick
+                if ($b) {
+                    $md = [Security.Cryptography.MD5]::Create(); $h = [BitConverter]::ToString($md.ComputeHash([byte[]]$b)).Replace('-', ''); $md.Dispose()
+                    if ($h -ieq [string]$p.indexFileMd5) { try { $list = ConvertTo-ServerList ([Text.Encoding]::UTF8.GetString($b).TrimStart([char]0xFEFF) | ConvertFrom-Json) } catch { } }
+                }
+            }
+            if ($script:cliCancel) { return }
+            $w = '받지 못함'
+            if ($list) { $script:cliLists[$key] = $list; $w = '받음' } else { $script:cliListNote[$key] = $why }
+            Log ('[서버 목록] {0}  {1} {2}: {3}' -f $row.Cl.Name, $n.Pack, $n.Ver, $w)
+        }
+    }
+}
+# 목록을 서버에서 받을지 확인. PC 에 있는 목록(파란색)과 없는 목록(빨간색)을 나눠 보여 준다. 반환: 받으면 $true
+function Get-ServerListLines($rows, [string]$prop) {
+    return @($rows | Where-Object { $_.Check.$prop } | ForEach-Object { '•  {0}: {1}' -f $_.Cl.Name, (@($_.Check.$prop | ForEach-Object { '{0} {1}' -f $_.Pack, $_.Ver }) -join ', ') })
+}
+function Confirm-ServerLists($rows) {
+    $have = @(Get-ServerListLines $rows 'Have'); $need = @(Get-ServerListLines $rows 'Need')
+    $dg = New-DialogForm '서버 파일 목록 확인' 520 300
+    $y = 16
+    # 제목과 목록이 든 색 상자. 목록이 길면 상자 안에서 스크롤한다. 반환: 상자 높이
+    $section = {
+        param([string]$title, $lines, $fill, $line, $accent, $top)
+        $box = New-Object Windows.Forms.Panel; $box.BackColor = $fill; $box.Tag = @{ Fill = $fill; Line = $line }
+        Set-DoubleBuffered $box
+        $box.Add_Paint({ param($p, $e) $g = $e.Graphics; $g.SmoothingMode = 'AntiAlias'; $g.Clear($p.Parent.BackColor); Draw-Round $g (Rc 0 0 $p.Width $p.Height) $p.Tag.Fill $p.Tag.Line 1 $false (S 8) })
+        $tl = New-DlgLabel $title $accent; $tl.Font = $fontBold; $tl.UseMnemonic = $false
+        [void](Add-DlgControl $box $tl 16 12 456 24)
+        $sc = New-Object Windows.Forms.Panel; $sc.BackColor = $fill
+        $tx = New-DlgLabel ($lines -join "`r`n"); $tx.Font = $fontBase; $tx.UseMnemonic = $false; $tx.AutoSize = $true
+        $tx.MaximumSize = New-Object Drawing.Size((S 436), 0); $tx.Location = New-Object Drawing.Point(0, 0)
+        $sc.Controls.Add($tx)
+        $h = [int][Math]::Ceiling($tx.GetPreferredSize((New-Object Drawing.Size((S 436), 0))).Height / (S 100) * 100) + 2
+        if ($h -gt 150) { $h = 150; $sc.AutoScroll = $true }
+        [void](Add-DlgControl $box $sc 16 42 460 $h)
+        [void](Add-DlgControl $dg $box 16 $top 488 ($h + 54))
+        return ($h + 54)
+    }
+    if ($have.Count -gt 0) { $y += (& $section '다음 점검에 필요한 파일 목록을 확인하였습니다.' $have (RGB 240 246 253) (RGB 178 208 240) $cAccent $y) + 12 }
+    $y += (& $section '다음 점검에 필요한 파일 목록을 찾을 수 없습니다.' $need $cNeedFill $cNeedLine $cDanger $y) + 16
+    $no = '[아니요]를 누르면 목록이 확인되어 가능한 점검만 진행합니다.'
+    if ($have.Count -eq 0) { $no = '[아니요]를 누르면 파일 비교를 건너뛰고 나머지 점검만 진행합니다.' }
+    $msg = New-DlgLabel ("쿠로게임즈 서버에서 해당 목록을 받을 수 있습니다.`r`n목록은 이번 점검에만 사용하며 저장하지 않습니다. 진행할까요?`r`n`r`n" + $no)
+    [void](Add-DlgControl $dg $msg 20 $y 484 92); $y += 104
+    $btnY = New-Button '예' $true $dg; $btnY.DialogResult = 'Yes'
+    $btnN = New-Button '아니요' $false $dg; $btnN.DialogResult = 'No'
+    [void](Add-DlgControl $dg $btnY 292 $y 100 34)
+    [void](Add-DlgControl $dg $btnN 404 $y 100 34)
+    $dg.ClientSize = New-Object Drawing.Size((S 520), (S ($y + 50)))
+    $dg.AcceptButton = $btnY; $dg.CancelButton = $btnN
+    try { return ([string]$dg.ShowDialog($form) -eq 'Yes') } finally { $dg.Dispose() }
+}
+
+# 목록 항목의 구분: Paks/UHD/HD/SD / saved / other
+function Get-ServerGroup([string]$key) {
+    foreach ($s in $CliShared) { if ($key.StartsWith('client/content/' + $s.ToLowerInvariant() + '/')) { return $s } }
+    if ($key.StartsWith('client/saved/')) { return 'saved' }
+    return 'other'
+}
+# 전용 파일로 종류 판정. $has: 파일 이름을 받아 있는지 돌려주는 블록. SDK 가 없으면 '' (판단할 수 없음)
+function Get-FileKind([scriptblock]$has) {
+    if (-not (& $has 'krsdk.dll')) { return '' }
+    foreach ($m in $CliMarks) { foreach ($f in $m.Files) { if (& $has $f) { return $m.Id } } }
+    return '50004'
+}
+function Get-KindNameById([string]$id) { foreach ($k in $script:KRKinds) { if ($k.Id -eq $id) { return $k.Name } }; if ($id) { return $id }; return '미확인' }
+
+# 클라이언트 한 곳의 앱 ID·종류 확인과 비교 준비 (파일 내용은 읽지 않음). $others: 목록을 대신 읽을 다른 게임 폴더
+# 반환: @{ Items; Root; AppId; Match; Outer; Shared = @{ 폴더 = @{ Dir; Own; List } }; Packs }
+function Get-ClientBase([string]$root, [string]$game, [string]$kind, $others) {
+    $c = @{ Items = @(); Quality = @(); Bundles = @{}; Packs = [ordered]@{}; Root = $null; AppId = ''; Top = ''; Match = $true; Outer = $null; Shared = [ordered]@{}; NoList = $false; Extra = @(); Need = @(); Have = @(); ConfId = '' }
+    $add = { param($code, $grade, $title, $detail, $file, $fix, $sel) $c.Items += @{ Code = $code; Grade = $grade; Title = $title; Detail = $detail; File = $file; Fix = [bool]$fix; Sel = [bool]($fix -and $sel) } }
+    $cfg = 'launcherDownloadConfig.json'
+    $rt = Read-RepairJson (Join-Path $game $cfg); $c.Root = $rt
+    $oldId = ''; $m = [regex]::Match($rt.Text, '"appId"\s*:\s*"(\d+)"'); if ($m.Success) { $oldId = $m.Groups[1].Value }
+    $conf = [string](Get-KRAppConfId $root)
+    $regId = ''; foreach ($k in $script:KRKinds) { if ($k.Name -eq $kind) { $regId = $k.Id } }
+    $want = $conf; if (-not $want) { $want = $regId }
+    $c.AppId = $want
+
+    # 설치된 팩과 버전
+    $vers = @{}; $busy = $false
+    if ($rt.State -eq 'ok' -and $rt.J.bundles -is [Management.Automation.PSCustomObject]) {
+        foreach ($b in $rt.J.bundles.PSObject.Properties) {
+            if ([string]$b.Value.state) { $busy = $true }
+            foreach ($pk in @($b.Value.resourcePacks)) {
+                if (-not $pk -or [string]$pk -notmatch '^[A-Za-z0-9_-]+$') { continue }
+                $v = [string]$b.Value.version
+                $pj = Read-RepairJson (Join-Path $game ('launcherDownloadConfig\' + $pk + '.json')); if ($pj.J -and [string]$pj.J.version -match $RepVerRx) { $v = [string]$pj.J.version }
+                if ($v -match $RepVerRx) { $vers[[string]$pk] = $v }
+            }
+        }
+    }
+    $lists = @{}; foreach ($pk in @($vers.Keys)) { $lists[$pk] = Read-ServerList $game $pk $vers[$pk] }
+    # PC 에 없으면 서버에서 받아 둔 목록을 쓴다
+    $c.ConfId = $conf; $srv = @{}
+    if ($conf) { foreach ($pk in @($vers.Keys)) { if (-not $lists[$pk]) { $x = $script:cliLists[('{0}|{1}|{2}' -f $conf, $pk, $vers[$pk])]; if ($x) { $lists[$pk] = $x; $srv[$pk] = $true } } } }
+
+    # 1) 런처와 게임 파일의 종류
+    $own = $lists['common']
+    $onDisk = { param($f) (Test-Path -LiteralPath (Join-Path $game ('Client\Binaries\Win64\' + $f)) -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $game ('Client\Binaries\Win64\ThirdParty\KrPcSdk_Global\' + $f)) -PathType Leaf) }
+    $inList = { param($f) $own.ContainsKey('client/binaries/win64/' + $f.ToLowerInvariant()) -or $own.ContainsKey($CliSdk + $f.ToLowerInvariant()) }
+    $diskId = Get-FileKind $onDisk; $listId = ''; if ($own -and -not $srv['common']) { $listId = Get-FileKind $inList }   # 서버에서 받은 목록은 늘 런처와 같은 종류이므로 판정에 쓰지 않는다
+    $fileId = $diskId; if ($listId) { $fileId = $listId }
+    if ($conf -and $regId -and $conf -ne $regId) { & $add 'reg' 'rec' '목록에 추가할 때와 런처의 종류가 다름' ('추가할 때 {0}, 현재 런처 설정 {1}. 폴더를 교체했다면 맞는 런처인지 확인하고, 맞으면 목록에서 제거한 뒤 다시 추가하세요.' -f (Get-RepairKindText $regId), (Get-RepairKindText $conf)) '런처의 Assets\KRApp.conf' $false $false }
+    if (-not $want) { & $add 'kind' 'info' '런처의 종류를 확인할 수 없음' '런처 설정에서 앱 ID를 읽을 수 없습니다. 런처를 한 번 실행한 뒤 도구를 다시 열어 점검하세요.' '런처의 Assets\KRApp.conf' $false $false; $c.Match = $false; $c.NoList = $true }
+    else {
+        $bad = @($fileId | Where-Object { $_ -and $_ -ne $want })   # 목록이 있으면 목록이 우선 (폴더에 남은 다른 런처 파일은 아래에서 따로 알린다)
+        if ($bad.Count -gt 0) {
+            $c.Match = $false
+            & $add 'mismatch' 'must' ('{0} 런처에 {1}용 게임 파일이 있음' -f (Get-KindNameById $want), (($bad | ForEach-Object { Get-KindNameById $_ }) -join ', ')) ('다른 런처의 게임 폴더를 덮어쓴 것으로 보입니다. {0} 런처에서 [게임 복구]를 진행한 뒤 다시 점검하세요. 종류가 맞을 때까지 파일은 비교하지 않습니다.' -f (Get-KindNameById $want)) 'Client\Binaries\Win64' $false $false
+        } elseif ($own) {
+            # 목록에 없는 다른 런처의 전용 파일. 고르면 백업한 뒤 삭제한다
+            foreach ($mk in $CliMarks) { foreach ($f in $mk.Files) { foreach ($dir in 'Client\Binaries\Win64\', 'Client\Binaries\Win64\ThirdParty\KrPcSdk_Global\') {
+                $rel = $dir + $f
+                if ((Test-Path -LiteralPath (Join-Path $game $rel) -PathType Leaf) -and -not $own.ContainsKey($rel.Replace('\', '/').ToLowerInvariant())) { $c.Extra += $rel }
+            } } }
+            if ($c.Extra.Count -gt 0) { & $add 'extra' 'info' ('다른 런처의 전용 파일이 남아 있음: ' + (@($c.Extra | ForEach-Object { Split-Path $_ -Leaf } | Select-Object -Unique) -join ', ')) '이 런처의 파일 목록에 없는 파일입니다. 게임이 정상이면 그대로 두어도 됩니다. 수정 시 백업한 뒤 삭제합니다.' ($c.Extra -join ', ') $true $false }
+        }
+    }
+
+    # 2) 앱 ID
+    if ($rt.State -ne 'ok') {
+        $t = '설정 파일 손상'; if ($rt.State -eq 'none') { $t = '설정 파일 없음' }
+        & $add 'cfg' 'must' $t '설치된 버전을 알 수 없어 파일을 비교할 수 없습니다. 링크 클라이언트는 [링크 관리]의 [링크 점검]에서 수정하고, 그 밖에는 런처에서 [게임 복구]를 진행하세요.' $cfg $false $false
+    } elseif ($want -and $oldId -ne $want -and ($conf -or -not $oldId)) {
+        $d = '클라이언트 {0}, 런처 {1}. ' -f (Get-RepairKindText $oldId), (Get-RepairKindText $want)
+        if ($c.Match) { $d += '수정 시 런처 값에 맞춥니다.' } else { $d += '게임 파일이 런처와 맞지 않아 앱 ID만 수정할 수 없습니다.' }
+        if ($oldId) { & $add 'appid' 'rec' '클라이언트의 앱 ID가 런처 설정과 다름' $d ($cfg + '의 appId') $c.Match $false }
+        else { & $add 'appid' 'rec' '클라이언트의 앱 ID 없음' $d ($cfg + '의 appId') $c.Match $false }
+    }
+    if (-not $c.Match) { return $c }
+
+    # 3) 비교할 목록
+    if ($busy) { & $add 'busy' 'info' '런처가 작업 중이거나 작업이 끝나지 않음' '업데이트나 [게임 복구]가 끝난 뒤 다시 점검하세요. 지금은 파일을 비교하지 않습니다.' $cfg $false $false; $c.NoList = $true; return $c }
+    if ($vers.Count -eq 0) { $c.NoList = $true; if ($rt.State -eq 'ok') { & $add 'nover' 'info' '파일 확인 불가: 설치된 버전을 알 수 없음' '런처에서 [게임 복구]를 진행한 뒤 다시 점검하세요.' $cfg $false $false }; return $c }
+    if ($own -and ($listId -or $srv['common'])) {
+        $c.Outer = @{}; foreach ($k in $own.Keys) { if ((Get-ServerGroup $k) -eq 'other') { $c.Outer[$k] = $own[$k] } }
+    } else {
+        $c.NoList = $true
+        $v = $vers['common']; if (-not $v) { $v = '현재' }
+        $d = $CliGuide
+        if ($conf -and -not $own -and $vers['common']) { $c.Need += @{ Pack = 'common'; Ver = $v }; $x = $script:cliListNote[('{0}|common|{1}' -f $conf, $v)]; if ($x) { $d = $x } }
+        & $add 'nolist' 'info' ('파일 확인 불가: {0} 버전의 서버 목록 없음' -f $v) $d ('launcherDownload\common\{0}\OriginResource.json' -f $v) $false $false
+    }
+    $miss = @(); $note = ''
+    foreach ($s in $CliShared) {
+        $pk = $s.ToLowerInvariant(); if ($s -eq 'Paks') { $pk = 'common' }
+        if (-not $vers.ContainsKey($pk)) { continue }
+        $dir = Join-Path $game ('Client\Content\' + $s); $li = Get-LinkInfo $dir; $isOwn = $true
+        if ($li.Kind -eq 'link') {
+            if (-not $li.TargetExists) { & $add ('broken' + $s) 'must' ('링크 깨짐: ' + $s) '연결된 폴더를 찾을 수 없습니다. [링크 관리]에서 다시 연결하거나 [깨진 링크 정리]를 진행하세요.' ('Client\Content\' + $s) $false $false; continue }
+            if ($li.Target) { $dir = Get-NormPath $li.Target }; $isOwn = $false
+        }
+        $src = $lists[$pk]
+        if (-not $src) { foreach ($o in @($others)) { if ($o -and $o -ne $game) { $src = Read-ServerList $o $pk $vers[$pk]; if ($src) { break } } } }
+        $l = @{}; if ($src) { foreach ($k in $src.Keys) { if ((Get-ServerGroup $k) -eq $s) { $l[$k] = $src[$k] } } }
+        if ($l.Count -eq 0) {
+            $miss += ('{0} {1}' -f $s, $vers[$pk])
+            if ($conf -and -not $src) {
+                if (@($c.Need | Where-Object { $_.Pack -eq $pk }).Count -eq 0) { $c.Need += @{ Pack = $pk; Ver = $vers[$pk] } }
+                $x = $script:cliListNote[('{0}|{1}|{2}' -f $conf, $pk, $vers[$pk])]; if ($x) { $note = $x }
+            }
+            continue
+        }
+        $c.Shared[$s] = @{ Dir = $dir; Own = $isOwn; List = $l; Pack = $pk }
+    }
+    if ($miss.Count -gt 0) {
+        $c.NoList = $true
+        if (-not $note) { $note = '이 품질을 설치한 런처에서 [게임 시작]을 누른 뒤 다시 점검하세요. 그래도 없으면 [게임 복구]를 마치고 [게임 시작]을 누르세요.' }
+        & $add 'nolist2' 'info' ('파일 확인 불가: 서버 목록 없음 ({0})' -f ($miss -join ', ')) $note 'launcherDownload' $false $false
+    }
+    # 비교할 수 있는 목록 (서버에서 받을지 물을 때 함께 보여 준다)
+    $hv = @(); if ($c.Outer) { $hv += 'common' }; foreach ($s in $c.Shared.Keys) { $hv += $c.Shared[$s].Pack }
+    foreach ($pk in @($hv | Select-Object -Unique)) { if (@($c.Need | Where-Object { $_.Pack -eq $pk }).Count -eq 0) { $c.Have += @{ Pack = $pk; Ver = $vers[$pk] } } }
+    return $c
+}
+
+# 비교할 파일 목록. 링크로 같은 파일을 쓰는 곳은 한 번만 읽도록 실제 경로로 합친다. $full: 공유 폴더도 내용까지 비교
+function Get-ClientJobs($rows, [bool]$full) {
+    $jobs = @{}
+    foreach ($row in $rows) {
+        $c = $row.Check; $row.Refs = @(); if (-not $c.Match) { continue }
+        if ($c.Outer) {
+            foreach ($x in $c.Outer.Values) {
+                $p = $row.Ds.Game + '\' + $x.Rel.Replace('/', '\'); $k = $p.ToLowerInvariant() + '|' + $x.Md5
+                if (-not $jobs.ContainsKey($k)) { $jobs[$k] = @{ Path = $p; Size = $x.Size; Md5 = $x.Md5; Hash = $true; Res = 0 } }
+                $row.Refs += @{ G = 'other'; Rel = $x.Rel; K = $k }
+            }
+        }
+        foreach ($s in $c.Shared.Keys) {
+            $sh = $c.Shared[$s]; $cut = ('client/content/' + $s + '/').Length
+            foreach ($x in $sh.List.Values) {
+                $p = $sh.Dir + '\' + $x.Rel.Substring($cut).Replace('/', '\'); $k = $p.ToLowerInvariant() + '|' + $x.Md5
+                if (-not $jobs.ContainsKey($k)) { $jobs[$k] = @{ Path = $p; Size = $x.Size; Md5 = $x.Md5; Hash = $full; Res = 0 } }
+                $row.Refs += @{ G = $s; Rel = $x.Rel; K = $k }
+            }
+        }
+    }
+    return $jobs
+}
+
+# 비교 실행. $tick: 진행률(0~1)을 받는 블록. 취소하면 $false
+function Invoke-ClientJobs($jobs, [scriptblock]$tick) {
+    Initialize-ClientVerify
+    $total = [long]1; foreach ($j in $jobs.Values) { if ($j.Hash) { $total += $j.Size } }
+    $base = [long]0
+    $groups = @($jobs.Values | Group-Object { [IO.Path]::GetPathRoot($_.Path) })
+    foreach ($g in $groups) {
+        $a = @($g.Group | Sort-Object { $_.Size } -Descending)
+        $v = New-Object WWCLVerify(([string[]]@($a | ForEach-Object { $_.Path })), ([long[]]@($a | ForEach-Object { $_.Size })), ([string[]]@($a | ForEach-Object { $_.Md5 })), ([bool[]]@($a | ForEach-Object { $_.Hash })))
+        $script:cliRun = $v
+        $n = 1; if ($g.Name -match '^([A-Za-z]):') { $n = Get-DriveThreads $Matches[1].ToUpperInvariant() }
+        if ($script:cliCancel) { return $false }
+        $v.Start($n)
+        while (-not $v.Finished) { & $tick ([Math]::Min(1.0, ($base + $v.Done) / $total)); if ($script:cliCancel) { $v.Cancel = $true }; Start-Sleep -Milliseconds 40 }
+        if ($script:cliCancel) { return $false }
+        for ($i = 0; $i -lt $a.Count; $i++) { $a[$i].Res = $v.Result[$i] }
+        foreach ($j in $a) { if ($j.Hash) { $base += $j.Size } }
+    }
+    return $true
+}
+
+# 비교 결과를 항목으로 정리
+function Add-ClientResult($rows, $jobs, [bool]$full) {
+    $why = @{ 2 = '없음'; 3 = '크기 다름'; 4 = '내용 다름'; 5 = '읽지 못함' }
+    foreach ($row in $rows) {
+        $c = $row.Check; $row.Bad = @(); $row.Sum = ''
+        if (-not $c.Match) { continue }
+        $cnt = [ordered]@{}
+        foreach ($r in $row.Refs) {
+            if (-not $cnt.Contains($r.G)) { $cnt[$r.G] = @{ N = 0; Bad = @(); Read = @() } }
+            $o = $cnt[$r.G]; $o.N++; $res = $jobs[$r.K].Res
+            if ($res -eq 1) { continue }
+            $w = $why[[int]$res]; if (-not $w) { $w = $why[5] }
+            $row.Bad += ('{0} ({1})' -f $r.Rel, $w)
+            if ($w -eq $why[5]) { $o.Read += $r.Rel } else { $o.Bad += ('{0} {1}' -f $r.Rel.Split('/')[-1], $w) }
+        }
+        $total = 0
+        foreach ($g in $cnt.Keys) {
+            $o = $cnt[$g]; $total += $o.N
+            $file = 'Client, Engine'; $who = '이 클라이언트의 런처에서'
+            if ($g -ne 'other') { $file = 'Client\Content\' + $g; if (-not $c.Shared[$g].Own) { $who = '링크된 폴더이므로 원본 런처에서' } }
+            if ($o.Bad.Count -gt 0) {
+                $ls = (@($o.Bad | Select-Object -First 3) -join ', '); if ($o.Bad.Count -gt 3) { $ls += (' 외 {0}개' -f ($o.Bad.Count - 3)) }
+                $nm = '게임 파일'; if ($g -ne 'other') { $nm = $g + ' 파일' }
+                $c.Items += @{ Code = 'file_' + $g; Grade = 'must'; Title = ('{0} {1}개가 서버 목록과 다름' -f $nm, $o.Bad.Count); Detail = ('{0}. {1} [게임 복구]를 진행하세요. 전체 목록은 진행 로그에 있습니다.' -f $ls, $who); File = $file; Fix = $false; Sel = $false }
+            }
+            if ($o.Read.Count -gt 0) { $c.NoList = $true; $c.Items += @{ Code = 'read_' + $g; Grade = 'info'; Title = ('읽지 못한 파일 {0}개' -f $o.Read.Count); Detail = '다른 프로그램이 사용 중일 수 있습니다. 게임과 런처를 종료한 뒤 다시 점검하세요.'; File = $file; Fix = $false; Sel = $false } }
+        }
+        if ($total -gt 0) { $row.Sum = '파일 {0:N0}개 비교' -f $total }
+    }
+}
+
+# 점검 목록에 있는 모든 클라이언트의 확인 준비 (파일 비교 전까지). 반환 형식은 Get-RepairScan 과 같다
+function Get-ClientScan {
+    $o = @{ Msg = ''; Time = (Get-Date -Format 'HH:mm'); Stamp = (Get-Date -Format 'yyyy-MM-dd HH:mm'); Src = $null; SrcVer = ''; SrcGame = ''; Rows = @(); Full = $false }
+    $st = @(); foreach ($cl in $script:checks) { if (-not $cl.Kind) { $cl.Kind = [string](Get-KRKindAuto $cl.Path) }; $st += @{ Cl = $cl; Ds = (Get-State $cl.Path) } }
+    if ($st.Count -eq 0) { $o.Msg = '점검할 클라이언트를 먼저 추가하세요.'; return $o }
+    # 공유 폴더의 목록은 링크 관리에 등록된 클라이언트에서도 빌려 볼 수 있다
+    $games = @(@($st | ForEach-Object { $_.Ds }) + @($script:clients | ForEach-Object { Get-State $_.Path }) | Where-Object { $_ -and $_.GameExists } | ForEach-Object { $_.Game } | Select-Object -Unique)
+    foreach ($s in $st) {
+        $row = @{ Cl = $s.Cl; Ds = $s.Ds; Check = @{ Items = @(); Match = $false }; Note = ''; Sum = ''; Bad = @(); Refs = @() }
+        if (-not $s.Ds -or -not $s.Ds.GameExists) { $row.Note = '게임 폴더 없음' }
+        else { $row.Check = Get-ClientBase $s.Ds.Root $s.Ds.Game ([string]$s.Cl.Kind) $games }
+        $o.Rows += $row
+    }
+    return $o
+}
+
+# ---------------------------------------------------------------- 점검 결과 화면 (링크 점검 창과 클라이언트 점검 탭이 함께 씀)
+
+$cRec = RGB 176 100 0
+$script:rep = $null          # 링크 점검 결과: @{ Msg; Time; Src; SrcVer; SrcGame; Rows = @(@{ Cl; Ds; Check; Note }) }. 창이 열려 있는 동안만
+$script:cli = $null          # 클라이언트 점검 결과 (형식은 rep 와 같고 Rows 에 Sum·Bad 추가)
+$script:cliBusy = $false; $script:cliCancel = $false; $script:cliRun = $null
+$script:rv = @{}             # 화면: link / client = @{ Mode; Win; Legend; Scroll; Panel; Run; Undo; Sum; Draw }
+$script:repUndo = @{ link = @(); client = @() }   # 되돌리기 기록 (실행하는 동안만)
+
+function Draw-RepairGrade($g, [int]$x, [int]$y, [string]$grade) {
+    $bt = '확인'; $bc = RGB 138 138 138
+    if ($grade -eq 'must') { $bt = '해결 필수'; $bc = $cDanger } elseif ($grade -eq 'rec') { $bt = '권장'; $bc = $cRec }
+    [void](Draw-Badge $g $x $y $bt $bc (S 84))
+}
+# 머리줄의 결과 문구. 반환: @{ T; C }
+function Get-RepairState($row) {
+    if ($row.Note) { return @{ T = $row.Note; C = $cSub } }
+    $n = @{ must = 0; rec = 0; info = 0 }; foreach ($it in @($row.Check.Items)) { $n[$it.Grade]++ }
+    $p = @()
+    if ($n.must) { $p += '해결 필수 {0}건' -f $n.must }
+    if ($n.rec) { $p += '권장 {0}건' -f $n.rec }
+    if ($n.info) { $p += '확인 {0}건' -f $n.info }
+    if ($p.Count -eq 0 -and -not $row.Check.NoList) { $p += '정상' }
+    if ($row.Check.NoList) { $p += '일부 확인 불가' }
+    if ($row.Sum) { $p += $row.Sum }
+    $col = $cOk; if ($n.must) { $col = $cDanger } elseif ($n.rec) { $col = $cRec } elseif ($n.info) { $col = $cSub }
+    return @{ T = ($p -join ' · '); C = $col }
+}
+function Test-CheckEmpty([string]$mode) { return ($mode -eq 'client' -and @($script:checks).Count -eq 0) }
+function Get-CurRep([string]$mode) { if ($mode -eq 'client') { return $script:cli }; return $script:rep }
+
+# 배지 설명, 결과 목록, 버튼을 만든다. $win: 대기 커서를 표시할 창
+function New-RepairView([string]$mode, $win, $parent, $btnParent) {
+    $lg = New-Object Windows.Forms.Panel
+    $lg.BackColor = $cCard; Set-DoubleBuffered $lg; $parent.Controls.Add($lg)
+    $lg.Add_Paint({
+        param($s, $e)
+        $g = $e.Graphics; $g.SmoothingMode = 'AntiAlias'; $g.Clear($cCard)
+        Draw-Round $g (Rc 0 0 $s.Width $s.Height) (RGB 250 250 250) $cBorder 1 $false (S 8)
+        $y = S 9
+        foreach ($k in @(@('must', '실행이나 업데이트에 문제가 될 수 있어 해결해야 합니다.'), @('rec', '정상 실행되면 그대로 두고, 런처나 게임에 문제가 있을 때 수정합니다.'), @('info', '바로 조치할 필요는 없습니다. 체크할 수 있는 항목은 원하면 수정할 수 있습니다.'))) {
+            Draw-RepairGrade $g (S 12) $y $k[0]
+            Draw-Txt $g $k[1] $fontBase (Rc (S 110) $y ($s.Width - (S 122)) (S 22)) $cText
+            $y += S 27
+        }
+    })
+    $sc = New-Object Windows.Forms.Panel
+    $sc.BackColor = $cCard; $sc.AutoScroll = $true; $parent.Controls.Add($sc)
+    $pn = New-Object Windows.Forms.Panel
+    $pn.BackColor = $cCard; $pn.Name = $mode; Set-DoubleBuffered $pn; $sc.Controls.Add($pn)
+    $b1 = New-Button '선택 문제 수정' $true $btnParent; $b1.Name = $mode
+    $b2 = New-Button '되돌리기' $false $btnParent; $b2.Name = $mode
+    $b3 = New-Button '수정 백업 삭제' $false $btnParent; $b3.Name = $mode
+    $b4 = New-Button '결과 복사' $false $btnParent; $b4.Name = $mode
+    $lb = New-Object Windows.Forms.Label
+    $lb.AutoSize = $false; $lb.ForeColor = $cSub; $lb.BackColor = $b1.BackColor; $lb.TextAlign = 'MiddleLeft'
+    $btnParent.Controls.Add($lb)
+    $script:rv[$mode] = @{ Mode = $mode; Win = $win; Legend = $lg; Scroll = $sc; Panel = $pn; Run = $b1; Undo = $b2; Del = $b3; Copy = $b4; Sum = $lb; Draw = @() }
+    $b1.Add_Click({ param($s, $e) Invoke-Repair $s.Name })
+    $b2.Add_Click({ param($s, $e) Invoke-RepairUndo $s.Name })
+    $b3.Add_Click({ param($s, $e) Invoke-RepairClean $s.Name })
+    $b4.Add_Click({ param($s, $e) Copy-CheckReport $s.Name })
+    $pn.Add_Paint({ param($s, $e) Show-RepairList $s $e.Graphics })
+    $pn.Add_MouseClick({
+        param($s, $e)
+        if (Test-CheckEmpty $s.Name) { Select-CheckFolder; return }
+        foreach ($d in $script:rv[$s.Name].Draw) {
+            if (-not $d.R.Contains($e.Location)) { continue }
+            if ($d.T -eq 'item') { if ($d.It.Fix) { $d.It.Sel = -not $d.It.Sel; Update-RepairView $s.Name } }
+            elseif ($d.X -and $d.X.Contains($e.Location)) { Remove-CheckClient $d.Cl }
+            return
+        }
+    })
+    $pn.Add_MouseMove({
+        param($s, $e)
+        $c = [Windows.Forms.Cursors]::Default; if (Test-CheckEmpty $s.Name) { $c = [Windows.Forms.Cursors]::Hand }
+        foreach ($d in $script:rv[$s.Name].Draw) { if (($d.T -eq 'item' -and $d.It.Fix -and $d.R.Contains($e.Location)) -or ($d.X -and $d.X.Contains($e.Location))) { $c = [Windows.Forms.Cursors]::Hand } }
+        if ($s.Cursor -ne $c) { $s.Cursor = $c }
+    })
+}
+
+# 점검 결과의 위치를 계산하고 버튼·요약을 갱신
+function Update-RepairView([string]$mode) {
+    $v = $script:rv[$mode]; if (-not $v) { return }
+    $w = [Math]::Max((S 300), $v.Scroll.ClientSize.Width)
+    if ($v.Scroll.Width -gt 0) { $w = [Math]::Max((S 300), $v.Scroll.Width - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth - 1) }
+    if (Test-CheckEmpty $mode) { $w = [Math]::Max((S 300), $v.Scroll.Width - 1) }
+    $dr = @(); $y = 0; $tx = S 140; $tw = $w - $tx - (S 12)
+    $n = @{ must = 0; rec = 0; info = 0 }; $sel = 0
+    $cur = Get-CurRep $mode; $rows = @()
+    if ($cur) {
+        if (-not $cur.Msg) {
+            $rows = @($cur.Rows)
+            if ($mode -eq 'link') {
+                $t = '비교 기준 (점검 대상 아님)'; if ($cur.SrcVer) { $t = '버전 ' + $cur.SrcVer + ' · ' + $t }
+                $dr += @{ T = 'head'; R = (Rc 0 $y $w (S 36)); Cl = $cur.Src; St = @{ T = $t; C = $cAccent }; X = $null }; $y += S 46
+            }
+        }
+    } elseif ($mode -eq 'client') { foreach ($cl in $script:checks) { $rows += @{ Cl = $cl; Check = @{ Items = @() }; Note = '점검 전' } } }
+    foreach ($row in $rows) {
+        $x = $null; if ($mode -eq 'client') { $x = Rc ($w - (S 34)) ($y + (S 4)) (S 28) (S 28) }
+        $dr += @{ T = 'head'; R = (Rc 0 $y $w (S 36)); Cl = $row.Cl; St = (Get-RepairState $row); X = $x }; $y += S 42
+        foreach ($it in @($row.Check.Items)) {
+            $n[$it.Grade]++; if ($it.Sel) { $sel++ }
+            $th = [Windows.Forms.TextRenderer]::MeasureText($it.Detail, $fontBase, (New-Object Drawing.Size($tw, 0)), [Windows.Forms.TextFormatFlags]'WordBreak').Height
+            $h = (S 32) + $th + (S 22) + (S 8)
+            $dr += @{ T = 'item'; R = (Rc 0 $y $w $h); It = $it; Dh = $th; X = $null }; $y += $h
+        }
+        $y += S 6
+    }
+    $v.Draw = $dr
+    $v.Panel.SetBounds($v.Scroll.AutoScrollPosition.X, $v.Scroll.AutoScrollPosition.Y, $w, [Math]::Max($y, $v.Scroll.Height - 2))
+    $v.Panel.Invalidate()
+    $v.Run.Enabled = ($sel -gt 0)
+    $v.Undo.Enabled = (@($script:repUndo[$mode]).Count -gt 0)
+    $v.Copy.Enabled = [bool]$cur
+    $v.Sum.ForeColor = $cSub; $v.Sum.Text = ''
+    if ($cur -and -not $cur.Msg) {
+        $v.Sum.Text = ('{0} {1}  ·  해결 필수 {2}건  ·  권장 {3}건  ·  확인 {4}건  ·  선택 {5}건' -f $cur.Time, $(if ($cur.Full) { '정밀 점검' } else { '점검' }), $n.must, $n.rec, $n.info, $sel)
+        if ($n.must -gt 0) { $v.Sum.ForeColor = $cDanger }
+    }
+    if ($mode -eq 'client') { $lblChkCnt.Text = '점검 목록 {0}개' -f @($script:checks).Count }
+}
+
+function Show-RepairList($s, $g) {
+    $g.SmoothingMode = 'AntiAlias'; $g.Clear($cCard)
+    $v = $script:rv[$s.Name]; $cur = Get-CurRep $s.Name; $msg = ''
+    if ($cur -and $cur.Msg) { $msg = $cur.Msg }
+    elseif (Test-CheckEmpty $s.Name) {
+        Draw-Round $g (Rc 2 2 ($s.Width - 5) ($s.Height - 5)) $cCard $cDash 2 $true (S 12)
+        $y = [int](($s.Height - (S 132)) / 2)
+        foreach ($t in '현재 목록에 등록된 클라이언트가 없습니다.', '[자동 탐색] [폴더 찾기] [링크 관리 목록 불러오기]', '를 누르거나 직접 폴더를 여기에 드롭하세요.') {
+            Draw-Txt $g $t $fontBig (Rc (S 12) $y ($s.Width - (S 24)) (S 40)) $cText 'HorizontalCenter,VerticalCenter,SingleLine'
+            $y += S 46
+        }
+        return
+    }
+    if ($msg) { Draw-Txt $g $msg $fontBase (Rc 0 0 $s.Width ([Math]::Min($s.Height, $v.Scroll.Height))) $cSub 'HorizontalCenter,VerticalCenter,WordBreak'; return }
+    foreach ($d in $v.Draw) {
+        $r = $d.R
+        if ($d.T -eq 'head') {
+            $bg = RGB 243 246 250; $pt = '링크'; $pc = $cOk; $right = $r.Width - (S 12)
+            $bd = $d.Cl.Role
+            if ($s.Name -eq 'client') { $bd = $d.Cl.Badge; $right = $r.Width - (S 42) }
+            if ($bd -eq 'none') { $pt = '일반'; $pc = RGB 110 122 138 }
+            elseif ($bd -eq 'src') { $bg = RGB 232 241 252; $pt = '원본'; $pc = $cAccent }
+            Draw-Round $g $r $bg $null 1 $false (S 6)
+            $px = (S 10) + (Draw-Badge $g (S 10) ($r.Y + (S 7)) $pt $pc (S 48)) + (S 10)
+            $nm = $d.Cl.Name; $nw = [Windows.Forms.TextRenderer]::MeasureText($nm, $fontBold).Width
+            # 이름을 줄 가운데에 두고, 크기가 다른 나머지 글자는 이름의 밑선에 맞춘다
+            $fm = Get-FontMetric $fontBold; $ny = $r.Y + [int][Math]::Round(($r.Height - $fm.Top - $fm.Bottom) / 2); $by = $ny + $fm.Base
+            Draw-Txt $g $nm $fontBold (Rc $px $ny ($nw + (S 4)) $r.Height) $cText 'Left,Top,SingleLine,EndEllipsis'
+            $px += $nw + (S 12); $sw = [Windows.Forms.TextRenderer]::MeasureText($d.St.T, $fontBase).Width + (S 4)
+            Draw-Txt $g $d.St.T $fontBase (Rc $px ($by - (Get-FontMetric $fontBase).Base) $sw $r.Height) $d.St.C 'Left,Top,SingleLine,EndEllipsis'
+            $px += $sw + (S 12)
+            Draw-Txt $g $d.Cl.Path $fontSmall (Rc $px ($by - (Get-FontMetric $fontSmall).Base) ([Math]::Max(1, $right - $px)) $r.Height) $cSub 'Right,Top,SingleLine,PathEllipsis'
+            if ($d.X) { Draw-Txt $g '✕' $fontBase $d.X (RGB 130 130 130) 'HorizontalCenter,VerticalCenter,SingleLine,NoPadding' }
+        } else {
+            $it = $d.It
+            if ($it.Fix) { Draw-Check $g (Rc (S 12) ($r.Y + (S 8)) (S 18) (S 18)) $it.Sel }
+            Draw-RepairGrade $g (S 42) ($r.Y + (S 6)) $it.Grade
+            Draw-Txt $g $it.Title $fontBold (Rc (S 140) ($r.Y + (S 4)) ($r.Width - (S 152)) (S 26)) $cText
+            $loc = $it.File; if ($loc -notlike '원본의*' -and $loc -notlike '런처의*') { $loc = 'Wuthering Waves Game\' + $loc }
+            Draw-Txt $g ('위치: ' + $loc) $fontSmall (Rc (S 140) ($r.Y + (S 32) + $d.Dh) ($r.Width - (S 152)) (S 22)) (RGB 130 130 130)
+            Draw-Txt $g $it.Detail $fontBase (Rc (S 140) ($r.Y + (S 32)) ($r.Width - (S 152)) $d.Dh) $cSub 'WordBreak'
+        }
+    }
+}
+$RepNotes = @('점검 결과에서 원하는 항목을 체크 후 [선택 문제 수정]을 누르세요.', '수정 후 런처에서 [게임 복구] 및 클라이언트가 정상적으로 실행되는 것을 확인하세요.')
+
+# ---------------------------------------------------------------- 클라이언트 점검 탭 (점검 목록은 링크 관리와 따로 저장)
+
+$cardRep = New-Card
+$lblRepTitle = New-Text '클라이언트 점검' $fontBold $cText $cardRep
+$lblRepSub = New-Text '게임 런처의 무결성 검사와는 별도로, 런처에서 인지하지 못하는 설정 영역을 점검합니다.' $fontBase $cSub $cardRep
+$btnCliScan = New-Button '점검 시작' $true $cardRep
+# 켜면 용량이 큰 공유 폴더도 내용까지 비교한다 (끄면 크기만)
+$tglRepFull = New-Toggle '공유 폴더 정밀 점검 (몇 분 걸림)' $false $null $cardRep
+$lblChkCnt = New-Text '' $fontBold $cText $cardRep
+$divChk = New-Object Windows.Forms.Panel; $divChk.BackColor = RGB 200 200 200; $cardRep.Controls.Add($divChk)
+$btnChkImp = New-Button '링크 관리 목록 불러오기' $false $cardRep
+$btnChkFind = New-Button '자동 탐색' $true $cardRep
+$btnChkAdd = New-Button '폴더 찾기' $false $cardRep
+New-RepairView 'client' $form $cardRep $form
+$boxRep = New-NoteBox $cardRep $RepNotes 'ⓘ' $cAccent $null $null
+$btnRepRun = $script:rv.client.Run; $btnRepUndo = $script:rv.client.Undo; $lblRepSum = $script:rv.client.Sum
+$btnRepDel = $script:rv.client.Del; $btnRepCopy = $script:rv.client.Copy
+$repairCtls = @($cardRep, $btnRepRun, $btnRepUndo, $btnRepDel, $btnRepCopy, $lblRepSum)
+foreach ($ctl in $repairCtls) { $ctl.Visible = $false }
+
+# 점검 목록의 배지: 링크를 쓰면 link, 링크 관리의 원본이거나 다른 클라이언트가 연결해 쓰는 곳이면 src, 그 밖에는 none
+function Update-CheckBadges {
+    $targets = @(); $srcs = @(); $own = @{}
+    foreach ($cl in @(@($script:checks) + @($script:clients))) {
+        $n = Get-NormPath $cl.Path
+        if ($cl.Role -eq 'src') { $srcs += $n }
+        if (-not $n -or $own.ContainsKey($n)) { continue }
+        $own[$n] = $false; $st = Get-State $cl.Path
+        if (-not $st -or -not $st.GameExists) { continue }
+        foreach ($it in $Items) {
+            $li = Get-LinkInfo (Join-Path $st.Game $it.Sub)
+            if ($li.Kind -eq 'link') { $own[$n] = $true; if ($li.Target) { $targets += [string](Get-NormPath $li.Target) } }
+        }
+    }
+    foreach ($cl in $script:checks) {
+        $n = Get-NormPath $cl.Path; $cl.Badge = 'none'
+        if ($own[$n]) { $cl.Badge = 'link' }
+        elseif ($srcs -contains $n -or @($targets | Where-Object { $_.StartsWith($n.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) { $cl.Badge = 'src' }
+    }
+}
+
+# 점검 목록에 추가. $list: @( @{ Path; Name; Kind } ), Name·Kind 는 비워도 됨. 반환: @{ Add; Dup; Bad }
+function Add-CheckClients($list) {
+    $o = @{ Add = @(); Dup = @(); Bad = @() }
+    foreach ($i in @($list)) {
+        $st = Get-State ([string]$i.Path)
+        if (-not $st -or -not ($st.Launcher -or $st.Exe)) { $o.Bad += [string]$i.Path; continue }
+        $dup = @($script:checks | Where-Object { (Get-NormPath $_.Path) -ieq (Get-NormPath $st.Root) })
+        if ($dup.Count -gt 0) { if (-not $dup[0].Kind) { $dup[0].Kind = [string]$i.Kind }; $o.Dup += $st.Root; continue }
+        $kind = Get-KRKindConf $st.Root; if (-not $kind) { $kind = [string]$i.Kind }; if (-not $kind) { $kind = [string](Get-KRKindAuto $st.Root) }
+        $base = [string]$i.Name; if (-not $base) { $base = $kind }; if (-not $base) { $base = Split-Path $st.Root -Leaf }
+        $nm = $base; $k = 2; while (@($script:checks | Where-Object { $_.Name -ieq $nm }).Count -gt 0) { $nm = '{0} ({1})' -f $base, $k; $k++ }
+        $script:checks = @($script:checks) + @{ Name = $nm; Path = $st.Root; Kind = $kind; Role = 'check'; Badge = 'none' }
+        $o.Add += $nm
+        Log ('[점검 목록 추가] {0}  {1}' -f $nm, $st.Root)
+    }
+    if ($o.Add.Count -gt 0 -or $o.Dup.Count -gt 0) { [void](Save-AppSettings) }
+    Sync-ClientResult
+    Update-CheckBadges
+    Update-RepairView 'client'
+    return $o
+}
+function Remove-CheckClient($cl) {
+    if ($script:busy) { return }
+    $script:checks = @($script:checks | Where-Object { (Get-NormPath $_.Path) -ine (Get-NormPath $cl.Path) })
+    [void](Save-AppSettings)
+    Log ('[점검 목록 제거] {0}  {1}' -f $cl.Name, $cl.Path)
+    Sync-ClientResult
+    Update-CheckBadges
+    Update-RepairView 'client'
+}
+# 폴더 찾기·끌어다 놓기: 넣지 못한 것만 알린다
+function Add-CheckPaths($paths) {
+    if ($script:busy) { return }
+    $o = Add-CheckClients @(@($paths) | ForEach-Object { @{ Path = [string]$_; Name = ''; Kind = '' } })
+    $t = @()
+    if ($o.Bad.Count -gt 0) { $t += "명조 클라이언트(launcher.exe 또는 Wuthering Waves.exe)를 찾을 수 없습니다:`r`n" + ($o.Bad -join "`r`n") }
+    if ($o.Dup.Count -gt 0) { $t += "이미 점검 목록에 있습니다:`r`n" + ($o.Dup -join "`r`n") }
+    if ($t.Count -gt 0) { Show-Warn ($t -join "`r`n`r`n") '알림' }
+}
+function Select-CheckFolder {
+    if ($script:busy) { return }
+    try { $p = [WWCLFolderPicker]::Pick($form.Handle, '점검할 클라이언트 폴더 선택 (명조 설치 폴더 또는 Wuthering Waves Game)', '') }
+    catch { Show-Warn ("폴더 선택 창을 열지 못했습니다.`r`n폴더를 목록에 끌어다 놓아 주세요.`r`n`r`n" + $_.Exception.Message); return }
+    if ($p) { Add-CheckPaths @($p) }
+}
+function Import-ManageClients {
+    if ($script:busy) { return }
+    if (@($script:clients).Count -eq 0) { Show-Warn '링크 관리에 등록된 클라이언트가 없습니다.' '알림'; return }
+    $o = Add-CheckClients @($script:clients | ForEach-Object { @{ Path = $_.Path; Name = $_.Name; Kind = [string]$_.Kind } })
+    if ($o.Bad.Count -gt 0) { Show-Warn ("다음 폴더는 클라이언트를 찾을 수 없어 불러오지 않았습니다:`r`n" + ($o.Bad -join "`r`n")) '알림' }
+    elseif ($o.Add.Count -eq 0) { Show-Warn '링크 관리의 클라이언트가 이미 모두 점검 목록에 있습니다.' '알림' }
+}
+
+# 클라이언트 점검 실행. 점검 중에 다시 누르면 취소
+function Invoke-ClientScan {
+    if ($script:cliBusy) { $script:cliCancel = $true; return }
+    if ($script:busy) { return }
+    if (@($script:checks).Count -eq 0) { Show-Warn '점검할 클라이언트를 먼저 추가하세요.' '알림'; return }
+    $full = [bool]$tglRepFull.Tag.On
+    $lock = @($btnChkImp, $btnChkFind, $btnChkAdd, $tglRepFull, $btnRepDel, $script:rv.client.Panel)
+    $script:cliBusy = $true; $script:cliCancel = $false; $res = $null; $err = ''
+    Set-Busy $true
+    foreach ($c in $lock) { $c.Enabled = $false }
+    $btnRepRun.Enabled = $false; $btnRepUndo.Enabled = $false; $btnRepCopy.Enabled = $false
+    $btnCliScan.Text = '취소'; $lblRepSum.ForeColor = $cSub; $lblRepSum.Text = '점검 준비 중...'
+    [Windows.Forms.Application]::DoEvents()
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        $script:cliLists = @{}; $script:cliListNote = @{}
+        $now = Get-ClientScan
+        $need = @($now.Rows | Where-Object { $_.Check.Need })
+        if (-not $now.Msg -and $need.Count -gt 0) {
+            $yes = Confirm-ServerLists $now.Rows
+            $sw.Restart()
+            if ($yes) {
+                $lblRepSum.Text = '서버 파일 목록 받는 중...'
+                Receive-ServerLists $need { [Windows.Forms.Application]::DoEvents() }
+                if (-not $script:cliCancel) { $lblRepSum.Text = '점검 준비 중...'; $now = Get-ClientScan }
+            }
+        }
+        if (-not $now.Msg) {
+            $now.Full = $full
+            $jobs = Get-ClientJobs $now.Rows $full
+            $ok = -not $script:cliCancel
+            if ($ok -and $jobs.Count -gt 0) {
+                $ok = Invoke-ClientJobs $jobs {
+                    param($p)
+                    $t = '게임 파일 비교 중... {0}%' -f [int][Math]::Floor($p * 100)
+                    if ($lblRepSum.Text -ne $t) { $lblRepSum.Text = $t }
+                    [Windows.Forms.Application]::DoEvents()
+                }
+            }
+            if ($ok) { Add-ClientResult $now.Rows $jobs $full; $res = $now }
+        } else { $res = $now }
+    } catch { $err = $_.Exception.Message }
+    finally {
+        $script:cliRun = $null; $script:cliBusy = $false
+        if (-not $form.IsDisposed) {
+            Set-Busy $false
+            $btnCliScan.Text = '점검 시작'
+            foreach ($c in $lock) { $c.Enabled = $true }
+        }
+    }
+    if ($form.IsDisposed) { return }
+    if ($err) { $res = @{ Msg = '점검하지 못했습니다: ' + $err; Rows = @() } }
+    if (-not $res) { Log ''; Log '[클라이언트 점검] 취소했습니다.'; Update-RepairView 'client'; return }
+    $res.Sec = $sw.Elapsed.TotalSeconds
+    $script:cli = $res; if (-not $err) { Update-CheckBadges }
+    $script:rv.client.Scroll.AutoScrollPosition = New-Object Drawing.Point(0, 0)
+    Update-RepairView 'client'
+    Start-LogFile 'check'
+    Write-CheckLog 'client' $res
+}
+# 점검 결과를 현재 점검 목록에 맞춘다: 뺀 곳은 지우고, 새로 넣은 곳은 점검 전으로 표시
+function Sync-ClientResult {
+    if (-not $script:cli) { return }
+    if ($script:cli.Msg) { $script:cli = $null; return }
+    $rows = @(); $left = 0
+    foreach ($cl in $script:checks) {
+        $hit = $null
+        foreach ($row in @($script:cli.Rows)) { if ((Get-NormPath $row.Cl.Path) -ieq (Get-NormPath $cl.Path)) { $hit = $row } }
+        if ($hit) { $hit.Cl = $cl; $rows += $hit; $left++ }
+        else { $rows += @{ Cl = $cl; Ds = $null; Check = @{ Items = @(); Match = $false }; Note = '점검 전'; Sum = ''; Bad = @(); Refs = @() } }
+    }
+    if ($left -eq 0) { $script:cli = $null } else { $script:cli.Rows = $rows }
+}
+# 설정을 고치거나 되돌린 뒤 결과 갱신. 파일 비교 결과는 그대로 두고 여기서 고칠 수 있는 항목만 다시 확인한다
+function Update-RepairResult {
+    if ($script:cli -and -not $script:cli.Msg) {
+        $now = Get-ClientScan
+        foreach ($row in @($script:cli.Rows)) {
+            if ($row.Note) { continue }
+            foreach ($n in @($now.Rows)) {
+                if ($n.Cl.Path -ne $row.Cl.Path) { continue }
+                $row.Check.Items = @(@($n.Check.Items | Where-Object { $_.Code -in 'appid', 'extra' }) + @($row.Check.Items | Where-Object { $_.Code -notin 'appid', 'extra' }))
+            }
+        }
+        Update-RepairView 'client'
+    }
+    if ($script:rv.link) { Invoke-RepairScan $false }
+}
+
+# ---------------------------------------------------------------- 점검 결과 기록과 복사, 수정 백업 삭제 (두 점검이 함께 씀)
+
+# 경로에 든 Windows 사용자 이름을 가린다 (결과를 다른 사람에게 보낼 수 있으므로)
+function Hide-UserName([string]$t) {
+    $t = [regex]::Replace($t, '(?i)(\\Users\\)[^\\/:*?"<>|\r\n]+', '${1}<사용자>')
+    if ($env:USERNAME) { $t = [regex]::Replace($t, '(?i)(?<=\\)' + [regex]::Escape($env:USERNAME) + '(?=\\|\s|$)', '<사용자>') }
+    return $t
+}
+# 도구와 Windows 환경 한 줄. 읽지 못한 값은 ? 로 둔다
+function Get-EnvLine {
+    $os = '?'; $uac = '?'
+    try {
+        $k = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        $nm = 'Windows 10'; if ([int]$k.CurrentBuildNumber -ge 22000) { $nm = 'Windows 11' }   # ProductName 은 11 에서도 10 으로 나온다
+        $os = '{0} {1} (빌드 {2}.{3})' -f $nm, $k.DisplayVersion, $k.CurrentBuildNumber, $k.UBR
+    } catch { }
+    try {
+        $p = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction Stop
+        if ($p.EnableLUA -eq 0) { $uac = '꺼짐' } elseif ($p.ConsentPromptBehaviorAdmin -eq 0) { $uac = '켜짐(알리지 않음)' } else { $uac = '켜짐' }
+    } catch { }
+    return ('도구 v{0} · {1} · PowerShell {2} · UAC {3}' -f $ToolVersion, $os, $PSVersionTable.PSVersion, $uac)
+}
+# 점검 결과를 글로 만든다. 로그와 [결과 복사]가 같은 내용을 쓴다
+function Get-CheckReport([string]$mode, $cur) {
+    $gr = @{ must = '해결 필수'; rec = '권장'; info = '확인' }
+    $t = '링크 점검'; if ($mode -eq 'client') { $t = '클라이언트 점검' }
+    $o = @(('[{0}] {1}' -f $t, $cur.Stamp).TrimEnd(), ('  ' + (Get-EnvLine)))
+    if ($cur.Msg) { $o += '  ' + $cur.Msg }
+    else {
+        if ($mode -eq 'client') {
+            $m = '공유 폴더(Paks, UHD, HD, SD)는 크기만, 나머지는 내용까지 비교'; if ($cur.Full) { $m = '공유 폴더(Paks, UHD, HD, SD)를 포함해 모두 내용까지 비교' }
+            $o += '  {0} ({1:N0}초)' -f $m, $cur.Sec
+        } else { $o += '  원본(비교 기준): {0} {1} · {2}' -f $cur.Src.Name, $cur.SrcVer, $cur.Src.Path }
+        foreach ($row in @($cur.Rows)) {
+            $kd = [string]$row.Cl.Kind; if (-not $kd) { $kd = '종류 미지정' }
+            $bd = '링크'; if ($mode -eq 'client') { $bd = switch ($row.Cl.Badge) { 'src' { '원본' } 'link' { '링크' } default { '일반' } } }
+            $o += '  [{0}] {1} · {2} · {3}' -f $row.Cl.Name, $kd, $bd, $row.Cl.Path
+            $o += '      ' + (Get-RepairState $row).T
+            foreach ($it in @($row.Check.Items)) { $o += '      - ({0}) {1}: {2}' -f $gr[$it.Grade], $it.Title, $it.Detail; $o += '          위치: ' + $it.File }
+            $bad = @($row.Bad | Where-Object { $_ })
+            foreach ($b in @($bad | Select-Object -First 200)) { $o += '          ' + $b }
+            if ($bad.Count -gt 200) { $o += '          외 {0}개' -f ($bad.Count - 200) }
+        }
+    }
+    return (Hide-UserName ($o -join "`r`n"))
+}
+function Write-CheckLog([string]$mode, $cur) { Log ''; Log (Get-CheckReport $mode $cur) }
+function Copy-CheckReport([string]$mode) {
+    $cur = Get-CurRep $mode; if (-not $cur -or $script:busy) { return }
+    try { [Windows.Forms.Clipboard]::SetDataObject((Get-CheckReport $mode $cur), $true, 10, 100) }
+    catch { Show-Warn ("클립보드에 복사하지 못했습니다. 잠시 후 다시 시도하거나 [최근 로그 열기]를 이용하세요.`r`n`r`n" + $_.Exception.Message) '알림'; return }
+    [void][WWCLMsg]::Show("점검 결과를 클립보드에 복사했습니다.`r`n경로에 든 Windows 사용자 이름은 <사용자>로 바꿨습니다.", '결과 복사', 'OK', 'Information')
+}
+
+# 게임 폴더 바로 아래의 backup_repair_<link 또는 client>_<시각> 중 이 점검에서 만든 것. 점검 표시가 없는 이름(정식 배포 전 형식)은 두 점검 모두에서 보여 준다.
+# 이름이 정확히 맞고, 링크가 아니며, 도구가 만든 settings 폴더만 든 것만 고른다
+function Get-RepairBackups([string]$game, [string]$mode) {
+    if (-not (Test-Path -LiteralPath $game -PathType Container)) { return @() }
+    $out = @()
+    foreach ($d in @(Get-ChildItem -LiteralPath $game -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match ('^backup_repair_(' + $mode + '_)?\d{8}_\d{6}$') })) {
+        if ((Get-LinkInfo $d.FullName).Kind -ne 'dir') { continue }
+        $in = @(Get-ChildItem -LiteralPath $d.FullName -Force -ErrorAction SilentlyContinue)
+        if ($in.Count -ne 1 -or $in[0].Name -ne 'settings' -or (Get-LinkInfo $in[0].FullName).Kind -ne 'dir') { continue }
+        $out += $d.FullName
+    }
+    return $out
+}
+function Invoke-RepairClean([string]$mode) {
+    if ($script:busy) { return }
+    $list = $script:clients; $t = '링크 점검'; if ($mode -eq 'client') { $list = $script:checks; $t = '클라이언트 점검' }
+    $cands = @(); $seen = @{}
+    foreach ($cl in @($list)) {
+        $st = Get-State $cl.Path
+        if (-not $st -or -not $st.GameExists) { continue }
+        foreach ($p in @(Get-RepairBackups $st.Game $mode)) {
+            if ($seen[$p.ToLower()]) { continue }; $seen[$p.ToLower()] = $true
+            $n = @(Get-ChildItem -LiteralPath $p -Recurse -File -Force -ErrorAction SilentlyContinue)
+            $cands += @{ Name = $cl.Name; Path = $p; Game = $st.Game; Files = $n.Count; Bytes = [double]($n | Measure-Object Length -Sum).Sum }
+        }
+    }
+    if ($cands.Count -eq 0) { Show-Warn ($t + '에서 만든 수정 백업이 없습니다.') '알림'; return }
+    $sum = 0; foreach ($c in $cands) { $sum += $c.Bytes }
+    $txt = @($cands | Select-Object -First 15 | ForEach-Object { '- [{0}] {1}  (파일 {2}개, {3})' -f $_.Name, $_.Path, $_.Files, (Format-Size $_.Bytes) })
+    if ($cands.Count -gt 15) { $txt += '- 외 {0}개' -f ($cands.Count - 15) }
+    $msg = $t + "에서 문제를 수정하기 전의 파일을 백업한 폴더를 영구 삭제합니다 (휴지통으로 가지 않음).`r`n런처의 [게임 복구]와 게임 실행이 정상인 것을 확인한 뒤에만 진행하세요. 삭제하면 해당 수정은 [되돌리기]할 수 없습니다.`r`n`r`n" + ($txt -join "`r`n") + ("`r`n`r`n모두 {0}개, {1}`r`n`r`n계속할까요?" -f $cands.Count, (Format-Size $sum))
+    if ([WWCLMsg]::Show($msg, ($t + ' · 수정 백업 삭제 확인'), 'YesNo', 'Warning', 'Button2') -ne 'Yes') { return }
+    $win = $script:rv[$mode].Win; $fail = 0
+    Set-Busy $true; $win.UseWaitCursor = $true
+    try {
+        Start-LogFile 'repair_clean'
+        Log ''; Log ('[수정 백업 삭제] {0} 시작' -f $t)
+        foreach ($c in $cands) {
+            if (@(Get-RepairBackups $c.Game $mode) -notcontains $c.Path) { $fail++; Log ('  [건너뜀] 확인하는 동안 바뀜: ' + $c.Path); continue }
+            if (Remove-DirAsync $c.Path) { Log ('  [삭제] ' + $c.Path) } else { $fail++; Log ('  [실패] ' + $c.Path) }
+        }
+        Log '[수정 백업 삭제] 끝'
+    } catch { $fail++; Log ('오류: ' + $_.Exception.Message) }
+    finally {
+        # 백업이 없어진 수정은 되돌릴 수 없으므로 기록에서 뺀다
+        foreach ($k in 'link', 'client') { $script:repUndo[$k] = @(@($script:repUndo[$k]) | Where-Object { $_ -and @($_.Recs | Where-Object { $_.Bak -and -not (Test-Path -LiteralPath $_.Bak) }).Count -eq 0 }) }
+        Set-Busy $false; $win.UseWaitCursor = $false
+        foreach ($k in 'link', 'client') { Update-RepairView $k }
+    }
+    if ($fail -gt 0) { Show-Warn ('폴더 {0}개는 삭제하지 못했습니다. 로그를 확인하세요.' -f $fail) '알림' }
+}
+
+# ---------------------------------------------------------------- 링크 점검 창 ([링크 관리] 상단에서 엶)
+
+function Show-LinkCheckDialog {
+    if ($script:busy) { return }
+    $dg = New-DialogForm '링크 점검' 880 672
+    $pg = New-Object Windows.Forms.Panel
+    $pg.BackColor = $cCard; $pg.SetBounds(0, 0, (S 880), (S 672)); $dg.Controls.Add($pg)
+    $t = New-Text '링크 상태와 링크 클라이언트의 설정이 원본과 맞는지 확인합니다. [링크 관리]에 등록된 클라이언트를 점검합니다.' $fontBase $cSub $pg
+    $t.SetBounds((S 16), (S 18), (S 700), (S 24))
+    $b = New-Button '다시 점검' $false $pg; $b.SetBounds((S 754), (S 12), (S 110), (S 34))
+    New-RepairView 'link' $dg $pg $pg
+    $v = $script:rv.link
+    $v.Legend.SetBounds((S 16), (S 56), (S 848), (S 94))
+    $v.Scroll.SetBounds((S 16), (S 160), (S 848), (S 330))
+    $nb = New-NoteBox $pg $RepNotes 'ⓘ' $cAccent $null $null
+    $nb.SetBounds((S 16), (S 500), (S 848), (S 68))
+    $v.Sum.SetBounds((S 16), (S 576), (S 848), (S 26))
+    $v.Run.SetBounds((S 16), (S 612), (S 150), (S 40))
+    $v.Undo.SetBounds((S 176), (S 612), (S 100), (S 40))
+    $v.Del.SetBounds((S 286), (S 612), (S 130), (S 40))
+    $v.Copy.SetBounds((S 426), (S 612), (S 100), (S 40))
+    $c = New-Button '닫기' $false $pg; $c.SetBounds((S 774), (S 612), (S 90), (S 40))
+    $dg.CancelButton = $c
+    $b.Add_Click({ Invoke-RepairScan })
+    $dg.Add_Shown({ Invoke-RepairScan })
+    try { [void]$dg.ShowDialog($form) }
+    finally { $script:rv.Remove('link'); $script:rep = $null; $dg.Dispose() }
+    Refresh-Manage $true
+}
+
+# 등록된 링크 클라이언트 전체 점검. 반환: @{ Msg; SrcGame; Rows }
+function Get-RepairScan {
+    $o = @{ Msg = ''; Time = (Get-Date -Format 'HH:mm'); Stamp = (Get-Date -Format 'yyyy-MM-dd HH:mm'); Src = $null; SrcVer = ''; SrcGame = ''; Rows = @() }
+    $src = $null; foreach ($cl in $script:clients) { if ($cl.Role -eq 'src') { $src = $cl } }
+    if (-not $src) { $o.Msg = '원본 클라이언트가 등록되어 있지 않습니다. [링크 관리]에서 먼저 등록하세요.'; return $o }
+    $ss = Get-State $src.Path
+    if (-not $ss -or -not $ss.Exe) { $o.Msg = "원본에 클라이언트가 없습니다.`r`n" + $src.Path; return $o }
+    $sv = Get-SyncSource $ss.Game; $srcVer = Get-ClientVersion $ss.Game
+    if ($sv.Bundles.Count -eq 0 -or -not $srcVer) { $o.Msg = "원본의 설정 파일을 읽을 수 없어 비교할 수 없습니다.`r`n원본 런처에서 [게임 복구]를 먼저 진행하세요."; return $o }
+    $o.SrcGame = $ss.Game; $o.Src = $src; $o.SrcVer = $srcVer.Content
+    foreach ($cl in $script:clients) {
+        if ($cl.Role -eq 'src') { continue }
+        $ds = Get-State $cl.Path
+        $row = @{ Cl = $cl; Ds = $ds; Check = @{ Items = @() }; Note = '' }
+        if (-not $ds -or -not $ds.GameExists) { $row.Note = '게임 폴더 없음' }
+        else {
+            $row.Check = Get-RepairCheck $ss.Game $ds.Root $ds.Game ([string]$cl.Kind) $sv $srcVer
+            if (-not $row.Check.Linked) { $row.Note = '링크 없음 · 제외' }
+        }
+        $o.Rows += $row
+    }
+    if ($o.Rows.Count -eq 0) { $o.Msg = '등록된 링크 클라이언트가 없습니다. [링크 관리]에서 먼저 등록하세요.' }
+    return $o
+}
+
+function Invoke-RepairScan([bool]$log = $true) {
+    $win = $form; if ($script:rv.link) { $win = $script:rv.link.Win }
+    $win.UseWaitCursor = $true
+    try {
+        $script:rep = Get-RepairScan
+    }
+    catch { $script:rep = @{ Msg = '점검하지 못했습니다: ' + $_.Exception.Message; Rows = @() } }
+    finally { $win.UseWaitCursor = $false }
+    if ($script:rv.link) { $script:rv.link.Scroll.AutoScrollPosition = New-Object Drawing.Point(0, 0) }
+    Update-RepairView 'link'
+    if (-not $log) { return }
+    Start-LogFile 'linkcheck'
+    Write-CheckLog 'link' $script:rep
+}
+
+function Invoke-Repair([string]$mode) {
+    $cur = Get-CurRep $mode; $win = $script:rv[$mode].Win
+    if (-not $cur -or $script:busy) { return }
+    # 화면에 표시한 뒤 상태가 바뀌었을 수 있어 다시 점검하고, 고른 항목 중 아직 남아 있는 것만 진행한다
+    $want = @{}
+    foreach ($row in @($cur.Rows)) { foreach ($it in @($row.Check.Items)) { if ($it.Sel) { $want[$row.Cl.Path + '|' + $it.Code] = $it.Detail } } }
+    if ($want.Count -eq 0) { return }
+    if ($mode -eq 'client') { $now = Get-ClientScan } else { $now = Get-RepairScan }
+    if ($now.Msg) { Show-Warn $now.Msg; Update-RepairResult; return }
+    $jobs = @(); $lines = @(); $dirs = @(); if ($now.SrcGame) { $dirs += $now.SrcGame }; $hit = 0
+    try {
+        foreach ($row in $now.Rows) {
+            $its = @(@($row.Check.Items) | Where-Object { $_.Fix -and $want[$row.Cl.Path + '|' + $_.Code] -ceq $_.Detail })
+            if ($its.Count -eq 0) { continue }
+            $hit += $its.Count
+            $codes = @($its | ForEach-Object { $_.Code })
+            $ed = @(Get-RepairEdits $row.Check $row.Ds.Game $codes)
+            $jobs += @{ Row = $row; Codes = $codes; Edits = $ed }; $dirs += $row.Ds.Game
+            $lines += ('[{0}]' -f $row.Cl.Name)
+            foreach ($e in $ed) { $lines += ('- ' + $e.Rel); foreach ($x in $e.Changes) { $lines += ('    ' + $x) } }
+        }
+    } catch { Show-Warn ("수정할 내용을 정하지 못했습니다. 아무것도 바꾸지 않았습니다.`r`n`r`n" + $_.Exception.Message); return }
+    if ($hit -ne $want.Count) { Show-Warn "점검한 뒤 상태가 바뀌었습니다. 아무것도 바꾸지 않았습니다.`r`n새 결과를 확인하고 다시 선택하세요." '알림'; Update-RepairResult; return }
+    $run = Get-RunningConflicts $dirs
+    if ($run.Count -gt 0) { Show-Warn ("런처(트레이 포함)나 게임이 실행 중입니다. 완전히 종료한 뒤 다시 시도하세요:`r`n" + ($run -join ', ')); return }
+    $ans = [WWCLMsg]::Show(("선택한 문제를 다음과 같이 수정합니다. 수정 전 파일은 각 게임 폴더의 backup_repair_* 에 백업합니다.`r`n`r`n" + ($lines -join "`r`n") + "`r`n`r`n계속할까요?"), '선택 문제 수정 확인', 'YesNo', 'Question', 'Button2')
+    if ($ans -ne 'Yes') { return }
+    $okN = @(); $fail = @(); $recs = @(); $games = @()
+    $win.UseWaitCursor = $true
+    try {
+        Start-LogFile 'repair'
+        Log ''; Log '[문제 수정] 시작'
+        $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+        foreach ($j in $jobs) {
+            Log ('[{0}]' -f $j.Row.Cl.Name)
+            try {
+                $recs += @(Invoke-RepairEdits $j.Row.Ds.Game $j.Edits ($mode + '_' + $stamp))
+                $games += $j.Row.Ds.Game; $okN += $j.Row.Cl.Name
+            } catch { $fail += $j.Row.Cl.Name; Log ('  [실패] ' + $_.Exception.Message + ' (수정 전 상태로 되돌렸습니다)') }
+        }
+        if ($recs.Count -gt 0) { $script:repUndo[$mode] = @($script:repUndo[$mode]) + @{ Recs = $recs; Games = $games; Names = $okN } }
+        Update-RepairResult
+        # 고친 항목이 다시 점검했을 때 남아 있으면 알린다
+        foreach ($j in $jobs) {
+            if ($okN -notcontains $j.Row.Cl.Name) { continue }
+            foreach ($row in @((Get-CurRep $mode).Rows)) {
+                if ($row.Cl.Path -ne $j.Row.Cl.Path) { continue }
+                $left = @(@($row.Check.Items) | Where-Object { $j.Codes -contains $_.Code } | ForEach-Object { $_.Title })
+                if ($left.Count -gt 0) { $fail += $row.Cl.Name; Log ('  [검증 실패] {0}: {1}' -f $row.Cl.Name, ($left -join ', ')) }
+            }
+        }
+        Log '[문제 수정] 끝'
+    } catch { $fail += '오류'; Log ('오류: ' + $_.Exception.Message) }
+    finally { $win.UseWaitCursor = $false; Update-RepairView $mode }
+    if ($fail.Count -gt 0) { Show-Warn ("일부 항목을 수정하지 못했습니다. 로그를 확인하세요.`r`n" + (@($fail | Select-Object -Unique) -join ', ')) '알림' }
+    else { [void][WWCLMsg]::Show(("선택한 문제를 수정했습니다: {0}`r`n`r`n이제 해당 런처를 열어 [게임 복구]를 진행하고 게임이 실행되는지 확인하세요.`r`n문제가 있으면 [되돌리기]로 수정 전 설정을 복원할 수 있습니다." -f ($okN -join ', ')), '문제 수정', 'OK', 'Information') }
+}
+
+function Invoke-RepairUndo([string]$mode) {
+    $st = @($script:repUndo[$mode]); if ($st.Count -eq 0 -or $script:busy) { return }
+    $en = $st[$st.Count - 1]
+    $run = Get-RunningConflicts @($en.Games)
+    if ($run.Count -gt 0) { Show-Warn ("런처(트레이 포함)나 게임이 실행 중입니다. 완전히 종료한 뒤 다시 시도하세요:`r`n" + ($run -join ', ')); return }
+    $ans = [WWCLMsg]::Show(("마지막 문제 수정을 취소하고 수정 전 설정으로 되돌립니다.`r`n대상: {0}`r`n`r`n계속할까요?" -f ($en.Names -join ', ')), '되돌리기 확인', 'YesNo', 'Warning', 'Button2')
+    if ($ans -ne 'Yes') { return }
+    Start-LogFile 'repair_undo'
+    Log ''; Log '[문제 수정 되돌리기] 시작'
+    $bad = Undo-RepairFiles $en.Recs
+    $script:repUndo[$mode] = @($st | Select-Object -First ($st.Count - 1))
+    Log '[문제 수정 되돌리기] 끝'
+    Update-RepairResult
+    if ($bad -gt 0) { Show-Warn ("파일 {0}개는 되돌리지 못했습니다. 로그를 확인하세요.`r`n수정 전 파일은 각 게임 폴더의 backup_repair_* 에 있습니다." -f $bad) '알림' }
+}
+
+$btnCliScan.Add_Click({ Invoke-ClientScan })
+$form.Add_FormClosing({ $script:cliCancel = $true; if ($script:cliRun) { $script:cliRun.Cancel = $true } })
+$btnChkImp.Add_Click({ Import-ManageClients })
+$btnChkFind.Add_Click({ if (-not $script:busy) { [void](Show-ScanDialog 'check') } })
+$btnChkAdd.Add_Click({ Select-CheckFolder })
+foreach ($c in @($cardRep, $script:rv.client.Scroll, $script:rv.client.Panel)) { Add-FileDrop $c { param($f) Add-CheckPaths (Get-DropFolders $f) } }
+
+# ---------------------------------------------------------------- 업데이트 확인 (비교와 안내만. 내려받거나 바꾸지 않음)
+
+$ReleaseBase = 'https://github.com/Lilly-Lily/lilly-scripts/releases/'
+$script:upd = @{ State = ''; Latest = ''; Url = '' }   # State: ''(확인 전) / busy / new / latest / fail
+$script:ud = $null                                     # 열려 있는 업데이트 확인 창
+
+# Release 목록에서 이 도구의 태그(WW-ClientLink-vX.Y) 중 가장 높은 것. 없으면 $null. (한 저장소에 여러 도구가 있어 releases/latest 는 쓰지 않음)
+function Select-LatestRelease($releases) {
+    $best = $null
+    foreach ($rel in @($releases)) {
+        if ($rel.draft -or $rel.prerelease) { continue }
+        $m = [regex]::Match([string]$rel.tag_name, '^WW-ClientLink-v(\d+(\.\d+){1,3})$')
+        if (-not $m.Success) { continue }
+        if ($best -and ([version]$m.Groups[1].Value) -le ([version]$best.Version)) { continue }
+        $url = [string]$rel.html_url
+        if (-not $url.StartsWith($ReleaseBase, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $best = @{ Version = $m.Groups[1].Value; Url = $url }
+    }
+    return $best
+}
+
+# 별도 실행 공간에서 조회하고 타이머로 결과를 받는다 (창이 멈추지 않게)
+function Start-UpdateCheck {
+    if ($script:upd.State -eq 'busy') { return }
+    $script:upd = @{ State = 'busy'; Latest = ''; Url = ''; Ps = $null; Async = $null; Timer = $null }
+    try {
+        $ps = [PowerShell]::Create()
+        [void]$ps.AddScript({
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $ProgressPreference = 'SilentlyContinue'
+            $list = Invoke-RestMethod -Uri 'https://api.github.com/repos/Lilly-Lily/lilly-scripts/releases?per_page=100' -UseBasicParsing -TimeoutSec 8 -UserAgent 'WW-ClientLink' -ErrorAction Stop
+            foreach ($x in $list) { $x | Select-Object tag_name, html_url, draft, prerelease }
+        })
+        $script:upd.Ps = $ps
+        $script:upd.Async = $ps.BeginInvoke()
+        $script:upd.Timer = New-Object Windows.Forms.Timer
+        $script:upd.Timer.Interval = 300
+        $script:upd.Timer.Add_Tick({
+            if (-not $script:upd.Async.IsCompleted) { return }
+            $script:upd.Timer.Stop()
+            $state = 'fail'
+            try {
+                $rel = Select-LatestRelease @($script:upd.Ps.EndInvoke($script:upd.Async))
+                if ($rel) {
+                    $script:upd.Latest = $rel.Version; $script:upd.Url = $rel.Url
+                    $state = 'latest'; if (([version]$rel.Version) -gt ([version]$ToolVersion)) { $state = 'new' }
+                }
+            } catch { }
+            finally { $script:upd.Ps.Dispose(); $script:upd.Timer.Dispose() }
+            $script:upd.State = $state
+            Update-UpdateView
+        })
+        $script:upd.Timer.Start()
+    } catch { $script:upd.State = 'fail' }
+    Update-UpdateView
+}
+
+# 확인 결과를 상단 버튼(새 버전이 있으면 파란색)과 열려 있는 창에 반영
+function Update-UpdateView {
+    $u = $script:upd
+    if ($u.State -ne 'busy') { $btnUpd.Tag.Primary = ($u.State -eq 'new'); $btnUpd.Invalidate() }
+    $d = $script:ud
+    if (-not $d) { return }
+    $d.Open.Visible = ($u.State -eq 'new')
+    $d.Retry.Visible = ($u.State -eq 'fail')
+    $d.Latest.Text = '-'; if ($u.Latest) { $d.Latest.Text = 'v' + $u.Latest }
+    switch ($u.State) {
+        'busy'   { $d.Msg.Text = '최신 버전을 확인하는 중입니다...'; $d.Msg.ForeColor = $cSub }
+        'new'    { $d.Msg.Text = '업데이트가 가능합니다.'; $d.Msg.ForeColor = $cAccent }
+        'latest' { $d.Msg.Text = '현재 최신 버전입니다.'; $d.Msg.ForeColor = $cText }
+        default  { $d.Msg.Text = '최신 버전을 확인할 수 없습니다. 인터넷 연결을 확인해 주세요.'; $d.Msg.ForeColor = [Drawing.Color]::FromArgb(198, 40, 40) }
+    }
+}
+
+function Show-UpdateDialog {
+    $dg = New-DialogForm '업데이트 확인' 440 190
+    $box = New-Object Windows.Forms.Panel
+    $box.BackColor = $cCard
+    Set-DoubleBuffered $box
+    $box.Add_Paint({
+        param($p, $e)
+        $g = $e.Graphics; $g.SmoothingMode = 'AntiAlias'
+        $g.Clear($p.Parent.BackColor)
+        Draw-Round $g (Rc 0 0 $p.Width $p.Height) $cCard $cBorder 1 $false (S 10)
+    })
+    [void](Add-DlgControl $dg $box 16 16 408 76)
+    [void](Add-DlgControl $box (New-DlgLabel '현재 버전' $cSub) 20 12 110 24)
+    [void](Add-DlgControl $box (New-DlgLabel ('v' + $ToolVersion)) 134 12 250 24)
+    [void](Add-DlgControl $box (New-DlgLabel '최신 버전' $cSub) 20 40 110 24)
+    $latest = New-DlgLabel '-'
+    [void](Add-DlgControl $box $latest 134 40 250 24)
+    $msg = New-DlgLabel ''
+    [void](Add-DlgControl $dg $msg 18 102 406 24)
+    $btnOpen = New-Button '다운로드 페이지 열기' $true $dg
+    $btnRetry = New-Button '다시 확인' $false $dg
+    $btnClose = New-Button '닫기' $false $dg
+    [void](Add-DlgControl $dg $btnOpen 132 140 180 34)
+    [void](Add-DlgControl $dg $btnRetry 212 140 100 34)
+    [void](Add-DlgControl $dg $btnClose 324 140 100 34)
+    $dg.CancelButton = $btnClose
+    $script:ud = @{ Form = $dg; Latest = $latest; Msg = $msg; Open = $btnOpen; Retry = $btnRetry }
+    $btnRetry.Add_Click({ Start-UpdateCheck })
+    $btnOpen.Add_Click({
+        try { Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $script:upd.Url + '"') -ErrorAction Stop; $script:ud.Form.Close() }
+        catch { Show-Warn ("페이지를 열지 못했습니다:`r`n" + $script:upd.Url) }
+    })
+    $dg.Add_Shown({ Start-UpdateCheck; Update-UpdateView })
+    try { [void]$dg.ShowDialog($form) }
+    finally { $script:ud = $null; $dg.Dispose() }
+}
+
+$btnUpd.Add_Click({ Show-UpdateDialog })
+
 # ---------------------------------------------------------------- 시작
 
 $script:settings = Read-Settings
 $script:clients = @(Sort-Clients $script:settings.Clients)
+$script:checks = @($script:settings.Checks)
 
-$form.Add_HandleCreated({ param($s, $e) [WWCLNative]::AllowDropMessages($s.Handle) })
 $form.Add_SizeChanged({
     if ($script:shownDone -and -not $script:fitting -and ($form.WindowState -ne 'Normal' -or $form.ClientSize.Height -ne $script:autoH)) { $script:autoSize = $false }
     Do-Layout
@@ -5593,6 +7253,8 @@ $form.Add_ResizeEnd({ $form.Invalidate($true) })
 $form.Add_Shown({
     Fit-Window
     $script:shownDone = $true
+    try { $script:topClick.AssignHandle($form.Handle) } catch { }
+    Start-UpdateCheck
     # 종류가 비어 있는 등록 클라이언트는 KRLauncher 기록으로 자동 판정 (화면이 뜬 뒤 한 번만)
     try {
         $kindFilled = $false
